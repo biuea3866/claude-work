@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""harness-feedback — 리뷰 지적의 반복 부류를 집계해 rules/ 환류 대상을 찾는다 (표준 라이브러리만 사용).
+
+사용:
+  harness-feedback scan [<run-id>] [--min N] [--write] [--json]
+    run-id 생략 시 가장 최근 runs/<id>.  review*/result.json 의 findings(p0~p2) 를 부류별로 집계한다.
+    반복(repeated) = 서로 다른 티켓 2곳 이상 또는 같은 티켓 2라운드 이상.  --min 으로 임계 변경(기본 2).
+    --write 는 runs/<id>/FINDINGS-LEDGER.md 에 집계를 기록한다.
+
+종료 코드: 0 = 환류 대상 없음, 3 = 규칙 없는 반복 부류 있음(RULE_MISSING), 4 = 규칙은 있는데 반복(LOAD_MISS 의심).
+rules/private-pipeline-ops.md §4·§10 이 이 명령을 자동 환류 단계에서 호출한다.
+"""
+import json
+import re
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+HARNESS = Path(__file__).resolve().parent.parent
+RUNS = HARNESS / "runs"
+RULES = HARNESS / "rules"
+
+# 부류 키 → (정규식(problem+direction+file), 대응 규칙 id 또는 None)
+CLASSES = {
+    "log-leak": (r"예외 메시지|getMessage|localizedMessage|toString\(|excerpt|응답 본문|본문 조각|stderr|로그.{0,20}(메시지|본문|유출|노출)|reason.{0,20}(로그|기록)", "private-log-safety"),
+    "guard-bypass": (r"Connector/J|ConnectionUrl|Hikari|dbname|다중 호스트|디코딩|허용목록|차분 테스트|LegacyDatabaseGuard|ScenarioTargetGuard|상주 (DB|저장소|서비스)", "private-guard-design"),
+    "seam-default": (r"기본값.{0,20}(불일치|다르)|데드|미소비|체인.{0,10}우회|@Value.{0,20}직접|FeatureFlag|소비하지 않", "private-pipeline-ops"),
+    "bang-bang": (r"`!!`|!! |no-double-bang|!!를|!!는", "private-be-code-convention"),
+    "abbreviation": (r"축약|\bvars\b|변수명", "private-be-code-convention"),
+    "encapsulation": (r"캡슐화|tell-don|Entity 밖|takeIf|상태를 .{0,10}밖", "private-be-code-convention"),
+    "tx-boundary": (r"@Transactional|readOnly|REQUIRES_NEW|트랜잭션 (경계|전파|롤백|속성)", "private-be-code-convention"),
+    "test-weak": (r"삼킨|runCatching|검출하지|검증하지 못|단언이 없|테스트 누락|테스트가 없|약한 검증|변조.{0,15}(미검출|없)|무의미|통과한다.{0,20}(검출|증명)", "private-test-strength"),
+    "layer-violation": (r"레이어|ArchitectureGuard|presentation.{0,5}domain|domain.{0,10}(Spring|JPA)", "private-be-code-convention"),
+    "sample-parity": (r"샘플.{0,25}(다르|불일치|와 달|반환|처리)|D2|PRD.{0,20}(실행 설정|동작)", "private-reimplementation-parity"),
+    "ownership": (r"소유 (경로|밖)|교차 수정|공용 (helper|헬퍼)|testFixtures", "private-ticket"),
+}
+
+
+def latest_run():
+    runs = sorted([p for p in RUNS.iterdir() if p.is_dir() and (p / "state.json").exists() or p.is_dir()], key=lambda p: p.stat().st_mtime)
+    if not runs:
+        sys.exit("runs/ 가 비어 있다")
+    return runs[-1]
+
+
+def load_json_loose(text):
+    text = text.strip()
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+    for m in sorted(re.finditer(r"\{", text), key=lambda m: m.start()):
+        depth = 0
+        for i in range(m.start(), len(text)):
+            c = text[i]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        return json.loads(text[m.start(): i + 1])
+                    except Exception:
+                        break
+    return None
+
+
+def ticket_round(name):
+    m = re.match(r"review-(?P<t>.+?)(?:-r(?P<r>\d+))?$", name)
+    if m:
+        return m.group("t"), int(m.group("r") or 1)
+    return name, 1
+
+
+def classify(text):
+    hits = []
+    for key, (pattern, _rule) in CLASSES.items():
+        if re.search(pattern, text):
+            hits.append(key)
+    return hits or ["other"]
+
+
+def rule_exists(rule_id):
+    return rule_id is not None and (RULES / f"{rule_id}.md").exists()
+
+
+def scan(run_dir, minimum):
+    findings = []
+    for d in sorted(run_dir.glob("review*")):
+        res = d / "result.json"
+        if not res.exists():
+            continue
+        data = load_json_loose(res.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(data, dict):
+            continue
+        ticket, rnd = ticket_round(d.name)
+        for f in data.get("findings", []) or []:
+            level = str(f.get("level", "")).lower()
+            if level not in ("p0", "p1", "p2"):
+                continue
+            text = " ".join(str(f.get(k, "")) for k in ("problem", "direction", "file"))
+            for cls in classify(text):
+                findings.append({"class": cls, "ticket": ticket, "round": rnd, "level": level,
+                                 "file": f.get("file", ""), "line": f.get("line", 0),
+                                 "problem": str(f.get("problem", ""))[:160]})
+    by_class = defaultdict(list)
+    for f in findings:
+        by_class[f["class"]].append(f)
+    rows = []
+    for cls, items in by_class.items():
+        tickets = sorted({i["ticket"] for i in items})
+        ticket_rounds = defaultdict(set)
+        for i in items:
+            ticket_rounds[i["ticket"]].add(i["round"])
+        multi_round = [t for t, r in ticket_rounds.items() if len(r) >= 2]
+        repeated = len(tickets) >= minimum or len(multi_round) >= 1 and minimum <= 2
+        rule_id = CLASSES.get(cls, (None, None))[1]
+        status = "ok"
+        if repeated and cls == "other":
+            status = "info"  # 미분류 — 사람이 훑어 새 부류 후보를 판단한다(집계 대상 아님)
+        elif repeated:
+            status = "LOAD_MISS" if rule_exists(rule_id) else "RULE_MISSING"
+        rows.append({"class": cls, "count": len(items), "tickets": tickets, "multi_round_tickets": multi_round,
+                     "repeated": repeated, "rule": rule_id, "rule_exists": rule_exists(rule_id), "status": status,
+                     "examples": [f"{i['ticket']}:{i['file']}:{i['line']} ({i['level']}) {i['problem']}" for i in items[:3]]})
+    rows.sort(key=lambda r: (r["status"] in ("ok", "info"), -r["count"]))
+    return rows, len(findings)
+
+
+def render(run_dir, rows, total):
+    out = [f"# FINDINGS-LEDGER — {run_dir.name}", "", f"p0~p2 지적 {total}건 (부류 중복 집계). 반복 = 티켓 2곳 이상 또는 같은 티켓 2라운드 이상.", "",
+           "| 부류 | 건수 | 티켓 수 | 반복 | 대응 규칙 | 상태 |", "|---|---|---|---|---|---|"]
+    for r in rows:
+        out.append(f"| {r['class']} | {r['count']} | {len(r['tickets'])} | {'예' if r['repeated'] else '-'} | {r['rule'] or '-'}{'' if r['rule_exists'] or not r['rule'] else ' (파일 없음)'} | {r['status']} |")
+    out += ["", "## 반복 부류 상세"]
+    for r in rows:
+        if r["repeated"] and r["class"] != "other":
+            out.append(f"### {r['class']} — {r['status']}")
+            out.append(f"- 티켓: {', '.join(r['tickets'])}" + (f" / 다라운드: {', '.join(r['multi_round_tickets'])}" if r["multi_round_tickets"] else ""))
+            out += [f"- 예: {e}" for e in r["examples"]]
+            if r["status"] == "RULE_MISSING":
+                out.append("- 조치: rules/ 에 해당 부류 규칙 추가 (private-pipeline-ops §10)")
+            else:
+                out.append("- 조치: 규칙은 있는데 반복됨 → 로드 누락. 해당 규칙이 구현·리뷰 프롬프트 어느 단계에 빠졌는지 점검해 스킬·지침 보정")
+            out.append("")
+    return "\n".join(out) + "\n"
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] != "scan":
+        print(__doc__)
+        return 2
+    args = argv[2:]
+    minimum, write, as_json, run_id = 2, False, False, None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--min":
+            minimum = int(args[i + 1]); i += 1
+        elif a == "--write":
+            write = True
+        elif a == "--json":
+            as_json = True
+        else:
+            run_id = a
+        i += 1
+    run_dir = (RUNS / run_id) if run_id else latest_run()
+    if not run_dir.exists():
+        print(f"run 없음: {run_dir}", file=sys.stderr)
+        return 2
+    rows, total = scan(run_dir, minimum)
+    if as_json:
+        print(json.dumps({"run": run_dir.name, "total": total, "classes": rows}, ensure_ascii=False, indent=1))
+    else:
+        print(render(run_dir, rows, total))
+    if write:
+        (run_dir / "FINDINGS-LEDGER.md").write_text(render(run_dir, rows, total), encoding="utf-8")
+    if any(r["status"] == "RULE_MISSING" for r in rows):
+        return 3
+    if any(r["status"] == "LOAD_MISS" for r in rows):
+        return 4
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

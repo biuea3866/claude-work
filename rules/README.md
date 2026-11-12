@@ -40,6 +40,11 @@ bin/harness rules --json          # 전체 인덱스
 | [private-fe-convention](./private-fe-convention.md) | MUST | private | `**/*.tsx`, `**/*.ts`, `**/*.jsx`, `**/*.js` | [개인] FE 코드 컨벤션 (React / React Native) |
 | [private-kafka-convention](./private-kafka-convention.md) | MUST | private | `**/docker-compose*.yml`, `**/docker-compose*.yaml`, `**/kafka/**` | [개인] Kafka 컨벤션 (로컬 docker compose / JSON 스키마) |
 | [private-mongodb-convention](./private-mongodb-convention.md) | MUST | private | `**/mongo/migration/*.js` | [개인] MongoDB 컨벤션 |
+| [private-log-safety](./private-log-safety.md) | MUST | private | `**/*.kt` | [개인] 로그 안전 규칙 (예외 메시지·외부 응답 기록 금지) |
+| [private-guard-design](./private-guard-design.md) | MUST | private | `**/*.kt`, `**/*.kts` | [개인] 안전 가드 설계 규칙 (접속 차단·검증 우회 방지) |
+| [private-test-strength](./private-test-strength.md) | MUST | private | `**/*Spec.kt`, `**/*Test.kt` | [개인] 테스트 강도 규칙 (변조 검출·실패 경로·검증 삼킴 금지) |
+| [private-reimplementation-parity](./private-reimplementation-parity.md) | MUST | private | 절차 | [개인] 재구현 동작 일치 규칙 (샘플·기존 구현과 동일 동작) |
+| [private-pipeline-ops](./private-pipeline-ops.md) | MUST | private | 절차 | [개인] 파이프라인 운영 규칙 (반복 판정·재작업 방지) |
 | [private-pr-guide](./private-pr-guide.md) | MUST | private | 절차 | [개인] PR 작성 가이드 |
 | [private-prd-template](./private-prd-template.md) | MUST | private | 절차 | [개인] PRD 템플릿 |
 | [private-redis-convention](./private-redis-convention.md) | MUST | private | `**/docker-compose*.yml`, `**/docker-compose*.yaml`, `**/redis/**` | [개인] Redis 컨벤션 (캐시 / 락 / 랭킹·세션 / pub-sub) |

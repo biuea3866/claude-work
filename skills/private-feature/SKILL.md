@@ -23,8 +23,10 @@ roles: [prd.author, prd.review, design.be, design.fe, design.db, design.review, 
 - 위 라우팅 표의 `invoke` 를 **그대로** 실행한다. `claude/*` 는 `Agent(...)`, `codex/*` 는 Bash 로 `codex exec`(페르소나를 stdin 으로 주입).
 - 표에 없는 role 이 필요하면 `~/.harness/bin/harness role <role>` 로 해석해 쓴다. 임의로 agent 를 고르지 않는다.
 - `codex exec` 는 별도 세션이라 컨텍스트를 물려받지 않는다 — **입력 파일 경로·산출 경로·계약을 프롬프트에 전부 적는다.** 산출물은 파일로 받고, 경로를 다음 단계 프롬프트에 넘긴다.
+- **codex 백그라운드 실행** — `run_in_background` 로 띄운 Bash 의 foreground 프로세스가 `codex exec` 자체여야 한다. 안에서 `&` 로 다시 띄우면 바깥 셸이 즉시 끝나 "completed" 알림이 시작 직후 오고 실제 완료 때는 알림이 없다. 끝에 `&` 를 붙이지 않고, 실행 직후 `pgrep -f "codex exec"` 로 생존을 확인한다. 병렬은 한 메시지에서 Bash 를 여러 번 호출해 만든다.
 - `<worktree>` 는 그 단계가 작업할 디렉토리다 (문서 단계는 산출물 저장 루트, 구현 단계는 해당 티켓 worktree).
 - codex 는 서브에이전트를 스폰할 수 없다(L1). **wave 병렬·fanout 은 메인 세션이 소유**하고, codex 단계는 단발 호출로 소비한다.
+- **규칙 선반영 (재작업 라운드 방지)** — 모든 `implement.*`·`review.*` 프롬프트에 [private-pipeline-ops](../../rules/private-pipeline-ops.md) §2·§3 의 공통 항목을 **처음부터** 싣는다. 구현: [private-log-safety](../../rules/private-log-safety.md)(+logger 호출 grep 첨부)·[private-test-strength](../../rules/private-test-strength.md)·`!!`/약어/`@Transactional` 변조·소유 경로, 재구현이면 [private-reimplementation-parity](../../rules/private-reimplementation-parity.md), 안전 가드면 [private-guard-design](../../rules/private-guard-design.md)(위협 모델 한 줄 포함). 리뷰: 위협 모델·p-level 판정 기준·정본 문서를 첫 프롬프트에 명시하고 재리뷰는 변경분만 본다. 리뷰 중간에 새 판정 기준을 만들어 주지 않는다.
 
 ## 실행 상태 관리 (runs/)
 
@@ -58,6 +60,7 @@ roles: [prd.author, prd.review, design.be, design.fe, design.db, design.review, 
 - 마커가 없으면 중단하고 안내한다 (`touch .claude/private-project` + 커밋).
 - 앱 카테고리가 인수에서 특정되지 않으면 저장 루트의 디렉토리 목록을 보여주고 사용자에게 확인한다.
 - 인수가 기존 PRD 경로면 Step 1을 건너뛰고 Step 2부터 시작한다.
+- **환경 점검** ([private-pipeline-ops](../../rules/private-pipeline-ops.md) §1) — 설계 저장소 포트·이름이 이미 점유됐는지(`docker ps`, `lsof -iTCP -sTCP:LISTEN`) 확인한다. 상주 서비스가 있으면 구현 전에 사용자에게 충돌 해소 방식을 묻고, 모든 구현 지침에 "상주 서비스 접속 금지·접속 대상 일회용 컨테이너 고정(fail-closed)"을 싣는다. 실행 중인 프로세스·컨테이너·Gradle 데몬은 건드리지 않는다.
 
 ## Step 1 — PRD
 
@@ -81,6 +84,8 @@ roles: [prd.author, prd.review, design.be, design.fe, design.db, design.review, 
    - `run wave --repo <대상 레포>` 로 티켓별 워크트리를 확보하고 wave 단위 병렬 실행한다. 인프라 티켓(`implement.mysql`/`mongodb`/`kafka`/`redis`)이 선행 wave에 오도록 `depends_on` 이 잡혀 있어야 한다.
    - wave 마다 role `review.code`(코드) / `review.infra`(인프라) 게이트를 통과시킨다. `REQUEST_CHANGES` 면 엔진이 `retry.to` 를 재개방한다.
 2. 메인 세션은 tpm의 진행 보고(도메인 × wave × 티켓 표)를 사용자에게 중계한다. 게이트를 막는 실패는 즉시 보고.
+3. **반복 지적 자동 감지 (사용자 요청 불필요)** — 리뷰가 `REQUEST_CHANGES` 를 낼 때마다 `~/.harness/bin/harness-feedback scan <run-id> --write` 로 `runs/<run-id>/FINDINGS-LEDGER.md` 를 갱신한다. 같은 부류가 **2회**(서로 다른 티켓 2곳 또는 같은 티켓 2라운드) 나오면 ① 이후 모든 구현·리뷰 프롬프트에 해당 규칙을 선반영하고 ② `rules/` 에 그 부류 규칙이 없으면(`RULE_MISSING`) 즉시 추가한다([private-pipeline-ops](../../rules/private-pipeline-ops.md) §4·§10). 안전 가드류는 [private-guard-design](../../rules/private-guard-design.md) 에스컬레이션을 따른다 — 같은 부류 **2라운드 연속**이면 패턴 추가를 멈추고 구조 방식으로 전환, **3라운드 이상**이면 구현을 멈추고 사용자에게 방향을 확인한다.
+4. 머지 직전 [private-pipeline-ops](../../rules/private-pipeline-ops.md) §6·§7 — 빌드 도중 rebase 금지, 최신 `origin/main` 기준 `clean build` 1회와 증거(로그·XML 집계·갱신 시각·`!!` grep·소유 경로) 직접 확인, 에이전트 보고만으로 머지하지 않는다.
 
 ## Step 4 — 마무리 (자동)
 
@@ -91,6 +96,19 @@ roles: [prd.author, prd.review, design.be, design.fe, design.db, design.review, 
 2. `gh pr create --base main` 로 PR 생성 (제목: `[티켓ID] - <type> : 제목`, 본문: PRD·TDD 링크 + 변경 요약).
 3. **role `review.code`** — PR 재리뷰. p0~p3 전부 반영 확인 시 리뷰어가 `gh pr merge --squash --auto # p3-reflected` 실행. 미반영이 있으면 담당 implementer 수정 → 재리뷰 반복. 머지 후 티켓 브랜치 삭제.
 4. **`main` 머지 = dev 배포** — 여기까지가 이 파이프라인의 범위다. 여러 티켓을 원자적으로만 릴리즈해야 하는 피치 못할 경우에만 피처 브랜치를 쓰되 base는 `main`, 근거를 PR에 남긴다.
+
+## Step 5 — 규칙 환류 (자동, 사용자 요청 불필요)
+
+파이프라인의 마지막 티켓이 머지되고 최종 통합 리뷰가 끝나면, **완료 보고 직전에** 메인 세션이 스스로 수행한다. 사용자가 "수정해 줘" 라고 요청하길 기다리지 않는다.
+
+1. `~/.harness/bin/harness-feedback scan <run-id> --write` 로 반복 부류를 집계한다(종료 코드 3 = 규칙 없는 반복 부류, 4 = 규칙은 있는데 반복).
+2. **`RULE_MISSING`** — 해당 부류의 규칙을 `rules/` 에 추가한다(실제 지적 사례 근거, 개조식 규칙 문체, README 목록·`private-code-review-criteria` 로드 목록 등록). 분류 정규식이 틀렸으면 `harness-feedback` 의 `CLASSES` 를 보정한다.
+3. **`LOAD_MISS`** — 규칙이 있는데 반복됐다. 그 규칙이 어느 프롬프트·스킬 단계에 실리지 않았는지 찾아 이 스킬(`SKILL.md`)·구현 지침을 보정한다.
+4. 미분류(`other`) 중 3건 이상 비슷한 지적이 있으면 새 부류 후보로 판단해 규칙화한다.
+5. 반영 후 `~/.harness/bin/harness lint` 가 오류 0 이어야 한다. 실패하면 되돌리고 보고한다.
+6. **추가·보강만** 한다 — 기존 규칙의 삭제·완화는 사용자 승인 없이 하지 않는다. 생성물(`~/.claude/CLAUDE.md`·`settings.json`)은 직접 고치지 않는다.
+7. 이 스킬(`SKILL.md`)·`rules/` 를 고쳤으면 `~/.harness/bin/harness lint` 로 확인한다. 설치본(프로파일 skills)은 하네스 원본을 가리키므로 별도 복사가 필요 없다(`build --install` 은 settings·훅까지 재생성하므로 스킬 반영 목적으로 실행하지 않는다).
+8. 반영 내역(추가·수정한 규칙·근거 부류·건수)을 완료 보고의 "규칙 환류" 항목에 **사후 보고**한다.
 
 ## prod 배포 (별도 요청 시)
 
@@ -106,5 +124,6 @@ prod 배포는 자동 진행하지 않는다 — 사용자가 요청하면 **rol
 - 구현: {wave × 티켓 완료 표}
 - 리뷰: {verdict 이력}
 - PR: {URL, 머지 여부 + raw 출력}
+- 규칙 환류: {Step 5 에서 추가·보강한 rules·SKILL.md, 근거 부류·건수 / 없음}
 - 미해결: {있으면}
 ```
