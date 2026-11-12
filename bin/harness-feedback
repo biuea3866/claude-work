@@ -9,16 +9,33 @@
 
 종료 코드: 0 = 환류 대상 없음, 3 = 규칙 없는 반복 부류 있음(RULE_MISSING), 4 = 규칙은 있는데 반복(LOAD_MISS 의심).
 rules/private-pipeline-ops.md §4·§10 이 이 명령을 자동 환류 단계에서 호출한다.
+
+사람 개입(friction) — 리뷰 지적은 에이전트끼리의 신호다. 사람이 끼어든 지점(정정·질문·게이트 반려)은 따로 모은다.
+  harness-feedback bind <run-id>          이 세션을 기존 run 에 바인딩 (실제 바인딩은 PostToolUse 훅이 명령을 보고 수행)
+  harness-feedback unbind <run-id>        run 종료 — 바인딩 제거 (FRICTION.jsonl 은 보존)
+  harness-feedback friction <run-id> [--write]   프롬프트 + 게이트 반려 사유를 F번호 목록으로 (--write → FRICTION.md)
+  harness-feedback retro-check <run-id>   RETRO.md 에 축 A 섹션과 모든 F번호 처분이 있는지 검사 (0 = 통과, 1 = 미완료)
+  harness-feedback hook-bind | hook-prompt  훅 전용 (stdin = 훅 JSON, 항상 exit 0)
+
+세션 id 는 훅만 볼 수 있다 — Claude 의 Bash 는 받지 못한다. 그래서 바인딩은 `harness run new` 출력이나
+`harness-feedback bind <run-id>` 명령을 PostToolUse 훅이 보고 만든다. 바인딩이 없으면 추측하지 않는다.
 """
 import json
+import os
 import re
 import sys
+import time
 from collections import defaultdict
 from pathlib import Path
 
 HARNESS = Path(__file__).resolve().parent.parent
-RUNS = HARNESS / "runs"
+RUNS = Path(os.environ.get("HARNESS_RUNS_DIR") or HARNESS / "runs")
 RULES = HARNESS / "rules"
+SESSIONS = RUNS / ".sessions"
+SESSION_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]*$")
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+DISPOSITIONS = ("memory", "하네스 수정", "문서 수정", "기각")
+TTL_DEFAULT_DAYS = 7
 
 # 부류 키 → (정규식(problem+direction+file), 대응 규칙 id 또는 None)
 CLASSES = {
@@ -146,8 +163,205 @@ def render(run_dir, rows, total):
     return "\n".join(out) + "\n"
 
 
+# ── 사람 개입(friction) 수집 ─────────────────────────────────────────────────
+
+def ttl_seconds():
+    raw = os.environ.get("HARNESS_FRICTION_TTL_DAYS", "")
+    days = int(raw) if raw.isdigit() else TTL_DEFAULT_DAYS
+    return days * 86400
+
+
+def valid_run(run_id):
+    return bool(run_id) and bool(RUN_ID_RE.match(run_id)) and (RUNS / run_id / "state.json").exists()
+
+
+def prune_sessions():
+    if not SESSIONS.is_dir():
+        return
+    limit = time.time() - ttl_seconds()
+    for path in SESSIONS.iterdir():
+        if path.is_file() and path.stat().st_mtime < limit:
+            path.unlink(missing_ok=True)
+
+
+def sessions_for(run_id):
+    if not SESSIONS.is_dir():
+        return []
+    return [p for p in SESSIONS.iterdir() if p.is_file() and p.read_text().strip() == run_id]
+
+
+def bound_run(session):
+    path = SESSIONS / session
+    return path.read_text().strip() if path.is_file() else None
+
+
+def bind(session, run_id):
+    SESSIONS.mkdir(parents=True, exist_ok=True)
+    for other in sessions_for(run_id):
+        if other.name != session:
+            other.unlink(missing_ok=True)  # 한 run 은 한 세션 — 버려진 세션의 무관한 입력이 섞이지 않게
+    (SESSIONS / session).write_text(run_id + "\n")
+
+
+def read_hook_input():
+    try:
+        data = json.loads(sys.stdin.read() or "{}")
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def response_text(response):
+    if isinstance(response, dict):
+        return "\n".join(str(response.get(k, "")) for k in ("stdout", "stderr", "output"))
+    return str(response or "")
+
+
+def hook_bind():
+    data = read_hook_input()
+    if not data:
+        return 0
+    session = str(data.get("session_id", ""))
+    if not SESSION_RE.match(session):
+        return 0
+    command = str((data.get("tool_input") or {}).get("command", ""))
+    run_id = None
+    if re.search(r"\bharness\s+run\s+new\b", command):
+        m = re.search(r"run 생성: runs/([A-Za-z0-9._-]+)", response_text(data.get("tool_response")))
+        run_id = m.group(1) if m else None
+    else:
+        m = re.search(r"\bharness-feedback\s+bind\s+(\S+)", command)
+        run_id = m.group(1) if m else None
+    if run_id and valid_run(run_id):
+        prune_sessions()
+        bind(session, run_id)
+    elif re.search(r"\bharness\s+run\s", command) and bound_run(session):
+        os.utime(SESSIONS / session)  # TTL 은 "프롬프트를 쳤나"가 아니라 "파이프라인이 진행됐나"로 잰다
+    return 0
+
+
+def hook_prompt():
+    data = read_hook_input()
+    if not data:
+        return 0
+    session = str(data.get("session_id", ""))
+    prompt = str(data.get("prompt", "")).strip()
+    if not SESSION_RE.match(session) or not prompt:
+        return 0
+    prune_sessions()
+    run_id = bound_run(session)
+    if not run_id or not valid_run(run_id):
+        return 0
+    record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "session": session, "source": "prompt", "prompt": prompt}
+    with open(RUNS / run_id / "FRICTION.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return 0
+
+
+def friction_items(run_dir):
+    items = []
+    log = run_dir / "FRICTION.jsonl"
+    if log.exists():
+        for line in log.read_text(encoding="utf-8").splitlines():
+            rec = load_json_loose(line) if line.strip() else None
+            if isinstance(rec, dict) and rec.get("prompt"):
+                items.append({"ts": str(rec.get("ts", "")), "source": "prompt", "text": str(rec["prompt"])})
+    journal = run_dir / "journal.jsonl"
+    if journal.exists():
+        for line in journal.read_text(encoding="utf-8").splitlines():
+            rec = load_json_loose(line) if line.strip() else None
+            if isinstance(rec, dict) and rec.get("event") == "gate-rejected":
+                items.append({"ts": str(rec.get("ts", "")), "source": f"gate-reject {rec.get('node', '')}".strip(),
+                              "text": str(rec.get("reason", ""))})
+    items.sort(key=lambda i: i["ts"])
+    for n, item in enumerate(items, 1):
+        item["id"] = f"F{n}"
+    return items
+
+
+def cell(text, limit=300):
+    flat = " ".join(str(text).split()).replace("|", "\\|")
+    return flat if len(flat) <= limit else flat[:limit] + "…"
+
+
+def recent_retros(run_dir, count=3):
+    others = sorted(p for p in RUNS.glob("*/RETRO.md") if p.parent != run_dir)
+    return others[-count:]
+
+
+def render_friction(run_dir, items):
+    out = [f"# FRICTION — {run_dir.name}", "",
+           f"사람 개입 {len(items)}건 (사용자 프롬프트 + 게이트 반려). RETRO.md 축 B 에서 F번호마다 처분 1개 "
+           f"({' / '.join(DISPOSITIONS)}) 를 남긴다.", "",
+           "| F | 시각 | 출처 | 내용 |", "|---|---|---|---|"]
+    out += [f"| {i['id']} | {i['ts']} | {i['source']} | {cell(i['text'])} |" for i in items]
+    retros = recent_retros(run_dir)
+    out += ["", "## 최근 회고 (미반영 제안 재게시 대상)"]
+    out += [f"- {p}" for p in retros] or ["- 없음"]
+    return "\n".join(out) + "\n"
+
+
+def friction(run_id, write):
+    run_dir = RUNS / run_id
+    if not run_dir.exists():
+        print(f"run 없음: {run_dir}", file=sys.stderr)
+        return 2
+    text = render_friction(run_dir, friction_items(run_dir))
+    print(text)
+    if write:
+        (run_dir / "FRICTION.md").write_text(text, encoding="utf-8")
+    return 0
+
+
+def retro_check(run_id):
+    run_dir = RUNS / run_id
+    retro = run_dir / "RETRO.md"
+    if not retro.exists():
+        print(f"RETRO.md 없음: {retro} — 작업 정리 단계 미완료")
+        return 1
+    lines = retro.read_text(encoding="utf-8").splitlines()
+    problems = []
+    if not any(re.match(r"^#+\s.*축 A", line) for line in lines):
+        problems.append("축 A(문서 드리프트) 섹션 없음")
+    for item in friction_items(run_dir):
+        row = next((line for line in lines if re.match(rf"^\|\s*{item['id']}\s*\|", line)), None)
+        if row is None:
+            problems.append(f"{item['id']} 처분 없음 — {cell(item['text'], 60)}")
+            continue
+        cells = [c.strip() for c in row.strip().strip("|").split("|")]
+        if not any(c in DISPOSITIONS for c in cells):
+            problems.append(f"{item['id']} 처분 값이 {'/'.join(DISPOSITIONS)} 가 아님")
+    if problems:
+        print("retro-check 실패:")
+        print("\n".join(f"- {p}" for p in problems))
+        return 1
+    print(f"retro-check 통과: {retro}")
+    return 0
+
+
+def unbind(run_id):
+    for path in sessions_for(run_id):
+        path.unlink(missing_ok=True)
+    return 0
+
+
 def main(argv):
-    if len(argv) < 2 or argv[1] != "scan":
+    command = argv[1] if len(argv) > 1 else ""
+    rest = argv[2:]
+    if command == "hook-bind":
+        return hook_bind()
+    if command == "hook-prompt":
+        return hook_prompt()
+    if command == "bind" and rest:
+        print(f"바인딩 요청: {rest[0]} (PostToolUse 훅이 이 세션에 연결한다)")
+        return 0 if valid_run(rest[0]) else 2
+    if command == "unbind" and rest:
+        return unbind(rest[0])
+    if command == "friction" and rest:
+        return friction(rest[0], "--write" in rest[1:])
+    if command == "retro-check" and rest:
+        return retro_check(rest[0])
+    if command != "scan":
         print(__doc__)
         return 2
     args = argv[2:]

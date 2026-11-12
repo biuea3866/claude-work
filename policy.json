@@ -42,6 +42,22 @@
       "fallback": ""
     },
     {
+      "id": "private-friction-bind",
+      "event": "PostToolUse",
+      "matcher": "Bash",
+      "script": "hooks/private-friction-bind.sh",
+      "enforcement": "advisory",
+      "fallback": ""
+    },
+    {
+      "id": "private-friction-log",
+      "event": "UserPromptSubmit",
+      "matcher": "",
+      "script": "hooks/private-friction-log.sh",
+      "enforcement": "advisory",
+      "fallback": ""
+    },
+    {
       "id": "private-block-env-read",
       "event": "PreToolUse",
       "matcher": "Bash",
