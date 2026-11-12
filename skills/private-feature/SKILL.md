@@ -1,6 +1,6 @@
 ---
 name: private-feature
-description: 개인 프로젝트 풀 파이프라인 — PRD 작성→검수→시니어 설계(be 먼저, fe/dba 병렬)→pm 정합 검증→구현 지휘(wave 병렬)→리뷰→PR 자동머지. 요구사항 텍스트 또는 기존 PRD 경로를 인수로 받는다. 사용자 게이트 2회(PRD 승인, 설계 승인). 가벼운 작업은 /private-implement.
+description: 개인 프로젝트 풀 파이프라인 — PRD 작성→검수→시니어 설계(be 먼저, fe/dba 병렬)→pm 정합 검증→구현 지휘(wave 병렬)→리뷰→PR 자동머지→AC 충족 확인→작업 정리(문서 드리프트·사람 개입 처분·규칙 환류). 요구사항 텍스트 또는 기존 PRD 경로를 인수로 받는다. 사용자 게이트 2회(PRD 승인, 설계 승인). 가벼운 작업은 /private-implement.
 user-invocable: true
 requires: L2
 roles: [prd.author, prd.review, design.be, design.fe, design.db, design.review, plan.coordinate, implement.be, implement.fe, implement.mysql, implement.mongodb, implement.kafka, implement.redis, review.code, review.infra, qa]
@@ -97,9 +97,51 @@ roles: [prd.author, prd.review, design.be, design.fe, design.db, design.review, 
 3. **role `review.code`** — PR 재리뷰. p0~p3 전부 반영 확인 시 리뷰어가 `gh pr merge --squash --auto # p3-reflected` 실행. 미반영이 있으면 담당 implementer 수정 → 재리뷰 반복. 머지 후 티켓 브랜치 삭제.
 4. **`main` 머지 = dev 배포** — 여기까지가 이 파이프라인의 범위다. 여러 티켓을 원자적으로만 릴리즈해야 하는 피치 못할 경우에만 피처 브랜치를 쓰되 base는 `main`, 근거를 PR에 남긴다.
 
-## Step 5 — 규칙 환류 (자동, 사용자 요청 불필요)
+## Step 5 — 요구사항 충족 확인 (자동)
 
-파이프라인의 마지막 티켓이 머지되고 최종 통합 리뷰가 끝나면, **완료 보고 직전에** 메인 세션이 스스로 수행한다. 사용자가 "수정해 줘" 라고 요청하길 기다리지 않는다.
+티켓 리뷰는 "티켓 단위 코드 품질"만 본다. 기능 전체가 **PRD 의 AC 를 실제로 충족했는지**는 마지막 티켓이 머지된 뒤 여기서 한 번 본다. 이 단계가 [private-pipeline-ops](../../rules/private-pipeline-ops.md) §8 의 "최종 통합 리뷰"다.
+
+1. **두 role 을 동시에 실행**한다. 프롬프트에는 PRD·TDD·티켓·머지된 PR 목록 경로만 싣고, **세션의 설계 경위는 넣지 않는다** — 작성자 편향을 격리하는 게 목적이다.
+
+   | 축 | role | 판정 |
+   |---|---|---|
+   | 1. AC 충족 | `design.review` | PRD 세부 정책의 User Story·AC 항목마다 충족/미충족 + 근거(`파일:라인` 또는 테스트명). **PRD 커버리지 표**로 낸다 |
+   | 4. 배포 의존성 | `design.review` | TDD Release Scenario 의 배포 순서(스키마 먼저/코드 먼저)·피처 플래그가 머지 순서와 맞는가 |
+   | 5. 롤백 | `design.review` | 단계별 롤백 지점(플래그 OFF·역방향 DDL)이 실제 코드·마이그레이션에 존재하는가 |
+   | 2. 테스트 커버 | `review.code` | AC 마다 대응 테스트가 있는가(scenario 레벨 포함). 티켓 경계를 넘는 흐름의 테스트 공백 |
+   | 3. 사이드 이펙트 | `review.code` | API↔FE 계약 정합, 저장소 전체 grep 불변식, 티켓 사이 이음새(기본값 불일치·데드 분기) |
+
+2. 미충족·p0~p2 가 있으면 **후속 티켓**(`{접두사}-NN`)을 만들어 Step 3 으로 되돌린다 — 이미 `main` 에 머지된 상태이므로 되돌리기가 아니라 보강이다. 보강 티켓도 같은 리뷰·머지 경로를 탄다. 보강 후 이 단계를 **변경분만** 다시 확인한다.
+3. 결과를 사용자에게 한 번 게시한다 — AC 항목별 충족/미충족 + 근거, 후속 티켓 목록.
+
+## Step 6 — 작업 정리 + 규칙 환류 (자동, 사용자 요청 불필요)
+
+Step 5 가 통과하면 **완료 보고 직전에** 메인 세션이 스스로 수행한다. 사용자가 "수정해 줘" 라고 요청하길 기다리지 않는다. 입력은 기억이 아니라 **파일**이다 — 리뷰 지적(`FINDINGS-LEDGER.md`)은 에이전트끼리의 신호이고, 사람이 끼어든 지점(`FRICTION`)은 AI 가 못 알아들었거나 컨텍스트가 없던 지점이다. 산출은 **세 축이며 모두 필수**다.
+
+**사람 개입 수집** — `harness run new` 시점에 훅(`private-friction-bind`)이 이 세션을 run 에 바인딩하고, 이후 사용자 프롬프트는 훅(`private-friction-log`)이 `runs/<run-id>/FRICTION.jsonl` 에 자동으로 쌓는다. 다른 세션에서 run 을 이어받으면 먼저 `~/.harness/bin/harness-feedback bind <run-id>` 를 실행한다(바인딩은 훅이 그 명령을 보고 만든다 — 세션 id 를 직접 다루지 않는다).
+
+### 축 A — 문서 드리프트 (코드 변경이 유발)
+
+- 이번 기능이 추가·제거한 엔드포인트·토픽·엔티티·설정 키를 대상 레포 `CLAUDE.md`·`AGENTS.md`·`docs/`·`.http` 샘플·앱 카테고리 문서 전반에 grep 해 갱신 대상을 찾는다. 개수·목록을 단언하는 문서(API 개수·route 수)는 특히 본다.
+- 갱신 대상이 있으면 **실제로 수정**한다 — 티켓 PR 은 이미 머지됐으므로 `origin/main` 기준 별도 브랜치 `docs/<기능명>-drift` 에서 `[NO-TICKET] - docs : ...` PR 1개로 올리고 Step 4 와 같은 리뷰·머지 경로를 탄다.
+- 문서는 최종 상태만 적는다 — "~로 이관됨"·"이후 더 이상 ~" 같은 이력 서술은 넣지 않는다(이력은 PR·커밋이 담당). 코드가 다른 배포 단위로 옮겨 갔으면 항목을 지우지 않고 담당 컴포넌트만 고친다.
+- 갱신 대상이 없으면 "드리프트 없음" + grep 근거(명령·매치 0건)를 남긴다.
+
+### 축 B — 컨텍스트 갭 (사람 개입이 유발)
+
+1. `~/.harness/bin/harness-feedback friction <run-id> --write` — 사용자 프롬프트와 게이트 반려 사유가 `F1..Fn` 목록(`FRICTION.md`)으로 나온다. 최근 run 3건의 `RETRO.md` 경로도 함께 나온다.
+2. **F번호 1건마다 처분 1개를 강제**한다. 처분 없는 F번호를 남기지 않는다.
+
+   | 처분 | 대상 | 반영 |
+   |---|---|---|
+   | `memory` | 사용자 취향·사실처럼 개인 자산으로 남길 것 | 즉시 memory 에 write (승인 불요) |
+   | `하네스 수정` | `rules/`·`skills/`·`agents/`·`roles.json` 의 누락·오류 | `~/.harness` 에 실제 수정 (아래 원칙) |
+   | `문서 수정` | 대상 레포 문서의 누락 | 축 A 의 docs PR 에 포함 |
+   | `기각` | 이번 한정 일회성 대화 | 사유 1줄 |
+
+3. 최근 `RETRO.md` 3건을 읽어 **미반영으로 남은 제안을 재게시**한다(제안 증발 방지).
+
+### 축 C — 리뷰 지적 환류
 
 1. `~/.harness/bin/harness-feedback scan <run-id> --write` 로 반복 부류를 집계한다(종료 코드 3 = 규칙 없는 반복 부류, 4 = 규칙은 있는데 반복).
 2. **`RULE_MISSING`** — 해당 부류의 규칙을 `rules/` 에 추가한다(실제 지적 사례 근거, 개조식 규칙 문체, README 목록·`private-code-review-criteria` 로드 목록 등록). 분류 정규식이 틀렸으면 `harness-feedback` 의 `CLASSES` 를 보정한다.
@@ -109,6 +151,24 @@ roles: [prd.author, prd.review, design.be, design.fe, design.db, design.review, 
 6. **추가·보강만** 한다 — 기존 규칙의 삭제·완화는 사용자 승인 없이 하지 않는다. 생성물(`~/.claude/CLAUDE.md`·`settings.json`)은 직접 고치지 않는다.
 7. 이 스킬(`SKILL.md`)·`rules/` 를 고쳤으면 `~/.harness/bin/harness lint` 로 확인한다. 설치본(프로파일 skills)은 하네스 원본을 가리키므로 별도 복사가 필요 없다(`build --install` 은 settings·훅까지 재생성하므로 스킬 반영 목적으로 실행하지 않는다).
 8. 반영 내역(추가·수정한 규칙·근거 부류·건수)을 완료 보고의 "규칙 환류" 항목에 **사후 보고**한다.
+
+### 반영 원칙 — 기본은 "포함"이다 (opt-out)
+
+- 이 단계는 제안서를 쓰는 단계가 아니라 **변경을 만드는 단계**다. 축 A·B·C 의 수정을 실제로 적용한다. `~/.harness` 수정은 격리 worktree 에서 커밋한다(전역 지침 §5).
+- 완료 보고에는 **적용한 diff·커밋**을 게시한다. 사용자가 **거부한 항목만 되돌린다**(`git revert`). 승인을 기다리지 않는다.
+- 기존 규칙의 삭제·완화는 예외다 — 사용자 승인 없이 하지 않는다(위 6).
+
+### 산출물·검증 게이트 (없으면 Step 6 미완료)
+
+`runs/<run-id>/RETRO.md` 를 Write 한다. 포함: `## 축 A` 섹션(갱신 파일·docs PR 또는 "드리프트 없음" 근거), `## 축 B` 섹션(`| F번호 | 입력 요약 | 처분 | 반영(커밋·파일·사유) |` 표), `## 축 C` 섹션(FINDINGS-LEDGER 요약·추가한 규칙), 재게시한 미반영 제안.
+
+완료 보고 전에 반드시 확인한다. 실패면 Step 6 을 다시 수행한다.
+
+```bash
+~/.harness/bin/harness-feedback retro-check <run-id>   # 0 = 축 A 섹션 + 모든 F번호 처분 존재
+~/.harness/bin/harness lint                            # 오류 0
+~/.harness/bin/harness-feedback unbind <run-id>        # 통과 후 바인딩 해제 (FRICTION.jsonl 은 보존)
+```
 
 ## prod 배포 (별도 요청 시)
 
@@ -124,6 +184,8 @@ prod 배포는 자동 진행하지 않는다 — 사용자가 요청하면 **rol
 - 구현: {wave × 티켓 완료 표}
 - 리뷰: {verdict 이력}
 - PR: {URL, 머지 여부 + raw 출력}
-- 규칙 환류: {Step 5 에서 추가·보강한 rules·SKILL.md, 근거 부류·건수 / 없음}
+- AC 충족: {Step 5 PRD 커버리지 표 — 충족 n / 전체 m, 후속 티켓}
+- 작업 정리: {RETRO.md 경로, 축 A docs PR 또는 "드리프트 없음", 축 B F번호 처분 집계(memory/하네스 수정/문서 수정/기각), retro-check raw 출력}
+- 규칙 환류: {Step 6 축 C 에서 추가·보강한 rules·SKILL.md, 근거 부류·건수 / 없음}
 - 미해결: {있으면}
 ```
