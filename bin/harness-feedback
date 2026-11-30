@@ -3,7 +3,7 @@
 
 사용:
   harness-feedback scan [<run-id>] [--min N] [--write] [--json]
-    run-id 생략 시 가장 최근 runs/<id>.  review*/result.json 의 findings(p0~p2) 를 부류별로 집계한다.
+    run-id 생략 시 가장 최근 runs/<id>.  review*/result.json 및 reviews/<ticket>/attempt-N/result.json 의 findings(p0~p2) 를 부류별로 집계한다.
     반복(repeated) = 서로 다른 티켓 2곳 이상 또는 같은 티켓 2라운드 이상.  --min 으로 임계 변경(기본 2).
     --write 는 runs/<id>/FINDINGS-LEDGER.md 에 집계를 기록한다.
 
@@ -27,6 +27,8 @@ import sys
 import time
 from collections import defaultdict
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'orchestration/runner'))
+import load_receipt as load_contract
 
 HARNESS = Path(__file__).resolve().parent.parent
 RUNS = Path(os.environ.get("HARNESS_RUNS_DIR") or HARNESS / "runs")
@@ -101,25 +103,130 @@ def rule_exists(rule_id):
     return rule_id is not None and (RULES / f"{rule_id}.md").exists()
 
 
-def scan(run_dir, minimum):
-    findings = []
-    for d in sorted(run_dir.glob("review*")):
-        res = d / "result.json"
-        if not res.exists():
+def evidence_read(directory, relative):
+    path = (directory / relative).resolve()
+    if not path.is_relative_to(directory.resolve()):
+        raise ValueError('evidence path escape')
+    return path.read_bytes()
+
+
+def missing_blocks_only(payload, receipt, body, context_bytes, missing):
+    """정본에서 누락 블록만 제거한 전송과 manifest 전체를 대조한다."""
+    original, expected = load_contract.assemble(body, context_bytes, HARNESS)
+    remaining = original[:expected['body']['end']]
+    entries, previous = [], expected['body']['end']
+    for entry in expected['sources']:
+        block = original[previous:entry['end']]
+        raw = original[entry['start']:entry['end']]
+        previous = entry['end']
+        if entry['id'] in missing:
+            if raw in payload:
+                return False
             continue
+        offset = len(remaining) + len(block) - len(raw)
+        remaining += block
+        entries.append(dict(entry, start=offset, end=len(remaining)))
+    expected['sources'] = entries
+    expected['payload_sha256'] = load_contract.sha(remaining)
+    receipt = dict(receipt, overrides=receipt.get('overrides', []),
+                   contextualAbsences=receipt.get('contextualAbsences', []))
+    return payload == remaining and receipt == expected
+
+
+def attempt_evidence(directory):
+    """선언된 성공/실패 문구가 아니라 독립 원문과 정본으로 누락을 재검증한다."""
+    try:
+        verification = load_contract.parsed(evidence_read(directory, 'verification.json'))
+        body, context_bytes = evidence_read(directory, 'body.txt'), evidence_read(directory, 'context.json')
+        payload = evidence_read(directory, 'task-spec.txt')
+        receipt = load_contract.parsed(evidence_read(directory, 'receipt.json'))
+        context = load_contract.parsed(context_bytes)
+        sources = load_contract.select_sources(context, HARNESS) + load_contract.contextual_sources(context)
+        for field, raw in [('body_sha256', body), ('context_sha256', context_bytes), ('payload_sha256', payload)]:
+            if verification.get(field) != load_contract.sha(raw):
+                return 'unknown'
+        canonical = {item.id: load_contract.sha(item.raw) for item in sources}
+        if verification.get('source_sha256') != canonical:
+            return 'unknown'
+        for item in sources:
+            if load_contract.sha(evidence_read(directory, 'sources/' + item.path.name)) != canonical[item.id]:
+                return 'unknown'
+        try:
+            load_contract.verify(payload, receipt, body, context_bytes, HARNESS)
+        except load_contract.LoadContractError as error:
+            present = {item.get('id') for item in receipt.get('sources', [])}
+            missing = set(canonical) - present
+            if (error.code == 'MANDATORY_MISSING' and verification.get('code') == error.code
+                    and verification.get('exit') == 2 and missing
+                    and set(verification.get('missingSourceIds', [])) == missing
+                    and missing_blocks_only(payload, receipt, body, context_bytes, missing)):
+                return 'confirmed'
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return 'unknown'
+
+
+def evidence_index(run_dir, index_path, findings):
+    if index_path is None:
+        return {}
+    data = load_contract.parsed(Path(index_path).read_bytes())
+    if not isinstance(data.get('attempts'), list):
+        raise ValueError('invalid evidence index')
+    result = {}
+    for entry in data['attempts']:
+        if not isinstance(entry, dict):
+            raise ValueError('invalid attempt record')
+        node, attempt = entry.get('node'), entry.get('attempt')
+        ids = entry.get('findingIds')
+        if not isinstance(node, str) or type(attempt) is not int or attempt < 1:
+            raise ValueError('invalid attempt identity')
+        directory = Path(entry.get('directory', '')).resolve()
+        matches = [item for item in findings if item['ticket'] == node and item['round'] == attempt]
+        valid_ids = {item['findingId'] for item in matches}
+        if (not ids or not isinstance(ids, list) or not all(isinstance(value, str) for value in ids)
+                or len(set(ids)) != len(ids) or not set(ids) <= valid_ids
+                or not directory.is_relative_to(run_dir.resolve()) or directory == run_dir.resolve()
+                or (node, attempt) in result or not matches
+                or any(directory != Path(item['reviewDirectory']).resolve() / 'load-contract' for item in matches)):
+            raise ValueError('unlinked or escaped evidence index')
+        status = attempt_evidence(directory)
+        result[node, attempt] = {identity: status for identity in ids}
+    return result
+
+
+def scan(run_dir, minimum, *, load_evidence_index=None):
+    findings = []
+    # 정해진 리뷰 레이아웃만 탐색한다. 산출물 내부 JSON은 리뷰로 간주하지 않는다.
+    candidates = [(directory / "result.json", *ticket_round(directory.name))
+                  for directory in sorted(run_dir.glob("review*"))]
+    for result in sorted(run_dir.glob("reviews/*/attempt-*/result.json")):
+        attempt = re.fullmatch(r"attempt-([0-9]+)", result.parent.name)
+        if attempt:
+            candidates.append((result, result.parent.parent.name, int(attempt.group(1))))
+    seen = set()
+    for res, ticket, rnd in candidates:
+        if not res.is_file():
+            continue
+        # 동일 경로의 심링크 별칭만 제외하며, 내용이 같은 별도 리뷰는 보존한다.
+        resolved = res.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
         data = load_json_loose(res.read_text(encoding="utf-8", errors="replace"))
         if not isinstance(data, dict):
             continue
-        ticket, rnd = ticket_round(d.name)
-        for f in data.get("findings", []) or []:
+        for ordinal, f in enumerate(data.get("findings", []) or [], 1):
             level = str(f.get("level", "")).lower()
             if level not in ("p0", "p1", "p2"):
                 continue
             text = " ".join(str(f.get(k, "")) for k in ("problem", "direction", "file"))
             for cls in classify(text):
                 findings.append({"class": cls, "ticket": ticket, "round": rnd, "level": level,
+                                 "findingId": f.get("id") or f"{ticket}:{rnd}:{ordinal}",
+                                 "reviewDirectory": str(res.parent),
                                  "file": f.get("file", ""), "line": f.get("line", 0),
                                  "problem": str(f.get("problem", ""))[:160]})
+    evidence = evidence_index(run_dir, load_evidence_index, findings)
     by_class = defaultdict(list)
     for f in findings:
         by_class[f["class"]].append(f)
@@ -140,6 +247,18 @@ def scan(run_dir, minimum):
         rows.append({"class": cls, "count": len(items), "tickets": tickets, "multi_round_tickets": multi_round,
                      "repeated": repeated, "rule": rule_id, "rule_exists": rule_exists(rule_id), "status": status,
                      "examples": [f"{i['ticket']}:{i['file']}:{i['line']} ({i['level']}) {i['problem']}" for i in items[:3]]})
+    for row in rows:
+        attempts = {}
+        for item in by_class[row['class']]:
+            key = item['ticket'], item['round']
+            current = attempts.setdefault(key, {'node': key[0], 'attempt': key[1],
+                                               'findingIds': [], 'evidenceStatus': 'unknown'})
+            current['findingIds'].append(item['findingId'])
+            if evidence.get(key, {}).get(item['findingId']) == 'confirmed':
+                current['evidenceStatus'] = 'confirmed'
+        row['attempts'] = list(attempts.values())
+        row['evidenceStatus'] = ('confirmed' if any(item['evidenceStatus'] == 'confirmed' for item in row['attempts'])
+                                 else 'suspected' if row['repeated'] and row['rule_exists'] else 'unknown')
     rows.sort(key=lambda r: (r["status"] in ("ok", "info"), -r["count"]))
     return rows, len(findings)
 
@@ -365,12 +484,17 @@ def main(argv):
         print(__doc__)
         return 2
     args = argv[2:]
-    minimum, write, as_json, run_id = 2, False, False, None
+    minimum, write, as_json, run_id, evidence_path = 2, False, False, None, None
     i = 0
     while i < len(args):
         a = args[i]
         if a == "--min":
             minimum = int(args[i + 1]); i += 1
+        elif a == "--load-evidence-index":
+            if i + 1 >= len(args):
+                return 2
+            evidence_path = args[i + 1]
+            i += 1
         elif a == "--write":
             write = True
         elif a == "--json":
@@ -382,7 +506,11 @@ def main(argv):
     if not run_dir.exists():
         print(f"run 없음: {run_dir}", file=sys.stderr)
         return 2
-    rows, total = scan(run_dir, minimum)
+    try:
+        rows, total = scan(run_dir, minimum, load_evidence_index=evidence_path)
+    except (OSError, ValueError, TypeError, KeyError):
+        print('invalid load evidence index', file=sys.stderr)
+        return 2
     if as_json:
         print(json.dumps({"run": run_dir.name, "total": total, "classes": rows}, ensure_ascii=False, indent=1))
     else:

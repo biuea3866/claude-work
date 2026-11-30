@@ -30,7 +30,7 @@
 | 런타임 | 레벨 | `hook_enforce` | `mcp` | verified |
 |---|---|---|---|---|
 | claude-code | L2 | ✅ (`settings.json` hooks) | ✅ | 확인됨 — 본 하네스의 기준 런타임 |
-| codex | L1 | ✅ (`~/.codex/hooks.json`) | ✅ | `spawn_subagent` 여부는 probe |
+| codex | L1 | 조건부 native PreToolUse (`$CODEX_HOME/hooks.json`) | ✅ | 0.171.0 bridge; trust/load 필수, [범위와 한계](adapters/codex/NATIVE.md); 현재 세션 미검증 |
 | gemini-cli | L1 | probe | ✅ | probe |
 | cursor | L1 | ✅ (`~/.cursor/hooks.json`) | probe | probe |
 

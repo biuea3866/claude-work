@@ -13,6 +13,9 @@ import sys
 import tempfile
 import time
 
+from provider_isolation import install
+PROVIDER_GUARD = install()
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -55,6 +58,7 @@ def write_exec(path, body):
     with open(path, "w") as f:
         f.write(body)
     os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+    PROVIDER_GUARD.register(path)
 
 
 # ─────────────────────────────────────────────────────────── 프롬프트 조립

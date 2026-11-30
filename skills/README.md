@@ -15,7 +15,7 @@ frontmatter 에 `requires`(적합성 레벨)·`roles`(사용 role) 선언 필수
 | `/private-release` | L1 | 개인 프로젝트 prod 릴리즈 — private-qa로 배포 가부를 조사하고, PASS면 YYYYMMDD-NN 태그를 따서 prod 프로필로 배포한다. QA FA… |
 | `/private-roadmap` | L2 | 개인 프로젝트 과제 발굴·구체화 — 경쟁사·고객 요구 조사(A‖B) → 교차 검증 → 신규 아이디어(A‖B) → 로드맵 → PRD 단위 과제 분리 → PRD 구체화·리뷰 → 과제 간 충돌 검증 → 확정. 지적 유형별 루프백… |
 
-## 그 외 (6개)
+## 그 외 (7개)
 
 외부 도구 연동 스킬. 하네스 라우팅 규약 적용 대상이 아니다.
 
@@ -26,6 +26,7 @@ frontmatter 에 `requires`(적합성 레벨)·`roles`(사용 role) 선언 필수
 | `/orchestration` |
 | `/orca-per-workspace-env` |
 | `/computer-use` |
+| `/orca-computer-use` |
 | `/retool-skill` |
 
 ## 커맨드 (commands/)

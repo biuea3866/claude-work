@@ -12,10 +12,18 @@ import io
 import contextlib
 import json
 import os
+
+os.environ.setdefault("HARNESS_CODEX_USAGE_PERCENT", "0")  # 실제 codex 세션 로그의 사용량(예산 게이트)에 테스트가 좌우되지 않게 한다
 import shutil
 import stat
 import sys
 import tempfile
+import hashlib
+from unittest.mock import patch
+from test_load_receipt import ApprovedInputBoundaryTests
+
+from provider_isolation import install
+PROVIDER_GUARD = install()
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -267,6 +275,7 @@ done
 echo '{"doc_path": "x.md", "ok": true}' > "$out"
 ''')
 os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+PROVIDER_GUARD.register(fake)
 os.environ["PATH"] = binp + os.pathsep + os.environ["PATH"]
 
 state = fresh_state()
@@ -506,6 +515,51 @@ rc, out = quiet(h.dispatch_wave, state, FAN_GRAPH, roles, repo=repo, plan_only=T
 check("fanout 미전개 시 중단", rc == 1, f"{rc} / {out[:200]}")
 
 h.errors.clear(); h.warns.clear()
+
+# 실제 상태 기계 경로: 승인 index는 티켓/receipt와 별도 coordinator 입력이다.
+authority_tickets = [TK('BE-01', 'implement.be', owns=['Example.kt'])]
+state = fan_state(authority_tickets, 't-authority')
+before = len(PROVIDER_GUARD.captured)
+rc, _ = quiet(h.dispatch_ready, state, FAN_GRAPH, roles, only=['implement[BE-01]'])
+check('승인 없는 실제 dispatch는 provider0', rc == 1 and len(PROVIDER_GUARD.captured) == before)
+fixture = ApprovedInputBoundaryTests()
+fixture.setUp()
+fixture.approved['entry_identity'] = {'run': 't-authority', 'node': 'implement[BE-01]', 'attempt': 1}
+source_paths = ['rules/00-core-directives.md', 'rules/private-be-code-convention.md',
+                'rules/private-test-strength.md', 'rules/private-pipeline-ops.md']
+source_pins = {path: hashlib.sha256(open(os.path.join(ROOT, path), 'rb').read()).hexdigest()
+               for path in source_paths}
+index_path = os.path.join(TMP, 'approved-index.json')
+index = {'entries': {'implement[BE-01]': {'approved_inputs': fixture.approved,
+                                        'source_pins': source_pins, 'harness_root': ROOT}}}
+original_index = json.dumps(index).encode()
+for variant in ('valid', 'raw-tamper', 'wrong-entry', 'wrong-source'):
+    state = fan_state(authority_tickets, 't-authority')
+    changed = json.loads(original_index)
+    entry = changed['entries']['implement[BE-01]']
+    if variant == 'wrong-entry':
+        entry['approved_inputs']['entry_identity']['node'] = 'other'
+    if variant == 'wrong-source':
+        entry['source_pins'][source_paths[0]] = '0' * 64
+    raw_index = json.dumps(changed).encode()
+    open(index_path, 'wb').write(raw_index + (b' ' if variant == 'raw-tamper' else b''))
+    variables = {'load_contract_index': index_path,
+                 'load_contract_index_sha256': hashlib.sha256(raw_index).hexdigest()}
+    before = len(PROVIDER_GUARD.captured)
+    with patch('subprocess.run', wraps=__import__('subprocess').run) as captured:
+        rc, output = quiet(h.dispatch_ready, state, FAN_GRAPH, roles,
+                           only=['implement[BE-01]'], variables=variables)
+    calls = len(PROVIDER_GUARD.captured) - before
+    if variant == 'valid':
+        payload = captured.call_args.kwargs.get('input', b'') if captured.called else b''
+        if isinstance(payload, str):
+            payload = payload.encode()
+        check('승인된 실제 dispatch fake1', rc == 0 and calls == 1, output[-300:])
+        check('실제 dispatch 전체 원문 전달', all(open(os.path.join(ROOT, path), 'rb').read()
+              in payload for path in source_paths))
+    else:
+        check('index 변조 실제 dispatch0 ' + variant, rc == 1 and calls == 0, output[-300:])
+fixture.doCleanups()
 
 shutil.rmtree(TMP, ignore_errors=True)
 print()

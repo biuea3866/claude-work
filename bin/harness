@@ -545,6 +545,46 @@ def budget_policy(roles, runtime):
     return spec if isinstance(spec, dict) else None
 
 
+# 구독·계정에서 지원하지 않는 모델을 가리키는 오류 — 재시도해도 같은 결과이므로 런타임을 바꿔야 한다
+MODEL_UNAVAILABLE_PATTERNS = (
+    "model_not_found",
+    "is not supported when using codex",
+    "model is not supported",
+    "does not exist or you do not have access",
+)
+
+
+def classify_runtime_failure(text):
+    """실패 출력이 '모델 사용 불가'(재시도 무의미)면 "model_unavailable", 아니면 None."""
+    lowered = (text or "").lower()
+    if any(pattern in lowered for pattern in MODEL_UNAVAILABLE_PATTERNS):
+        return "model_unavailable"
+    return None
+
+
+def failover_on_runtime_failure(state, roles, nid, text, spec_role=None):
+    """모델 사용 불가로 노드가 실패하면 fallback 프로파일로 즉시 전환한다.
+
+    사용량 임계(check_budget)와 달리 이 실패는 선택이 아니라 하드 정지다 — 사용자 게이트 없이
+    전환해 같은 오류가 반복되며 파이프라인이 멈추는 것을 막는다. 전환했으면 True.
+    """
+    if classify_runtime_failure(text) != "model_unavailable":
+        return False
+    role = state["nodes"].get(nid, {}).get("role") or spec_role
+    routing = resolve_routing(roles, role, None, state.get("profile")) if role else None
+    runtime = routing["runtime"] if routing else None
+    policy = budget_policy(roles, runtime) if runtime else None
+    target = (policy or {}).get("fallback_profile")
+    if not target or state.get("profile") == target:
+        return False
+    journal(state, "runtime-failover", node=nid, runtime=runtime, reason="model_unavailable",
+            from_profile=state.get("profile"), to_profile=target)
+    state["profile"] = target
+    save_state(state)
+    warn(f"{runtime} 모델 사용 불가 — 프로파일 전환: {target} (남은 노드부터 적용)")
+    return True
+
+
 def usage_line(usage, policy=None):
     """사용량 한 줄 요약."""
     if not usage:
@@ -927,6 +967,8 @@ def lint_gates():
             warn(f"policy.gates '{gate['id']}': {gate['enforcement']} 인데 fallback(절차 강제 경로) 미정의")
         if gate["enforcement"] not in ("blocking", "ask", "advisory"):
             err(f"policy.gates '{gate['id']}': enforcement 값이 잘못됨")
+    # Exact external inventory only; undeclared scripts remain orphan warnings.
+    registered.update(policy.get("foreign_hooks", {}).get("managed_scripts", {}))
     hooks_dir = os.path.join(HARNESS, "hooks")
     for fname in sorted(os.listdir(hooks_dir)):
         if fname.endswith(".sh") and fname not in registered:
@@ -2239,7 +2281,11 @@ def apply_fail(state, graph, roles, nid, reason="사유 미기재", kind="error"
     retry = spec.get("retry", {})
     node["attempts"] += 1
     node["reason"] = f"{kind}: {reason}"
-    if kind in retry.get("on", []) and node["attempts"] <= retry.get("max", 0):
+    if failover_on_runtime_failure(state, roles, nid, reason, spec.get("role")):
+        # 런타임 문제는 노드 결함이 아니므로 시도 횟수를 소모하지 않고 새 프로파일로 다시 연다
+        node["attempts"] -= 1
+        node["status"] = "pending"
+    elif kind in retry.get("on", []) and node["attempts"] <= retry.get("max", 0):
         node["status"] = "pending"
         warn(f"{nid} 실패 — 재시도 가능 ({node['attempts']}/{retry.get('max', 0) + 1})")
     else:

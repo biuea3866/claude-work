@@ -272,7 +272,7 @@ Tw-<티켓ID>-R private-code-reviewer       (deps: [Tw-<티켓ID>])
 - **같은 wave의 티켓 worker를 전부 start한 뒤 한 번만 wait한다.** 티켓당 `--worktree new-top-level --name <티켓ID>`.
 - 티켓 spec에는 티켓 md 경로 + TDD 경로 + "테스트 먼저(RED→GREEN→REFACTOR)"를 명시한다. worker 안에서 role `implement.be`가 TDD 순서를 강제한다.
 - 공용 테스트 헬퍼·fixture는 wave 1 계약 티켓이 소유한다 — 후행 티켓 spec에 "소비만 하고 만들지 않는다"를 적는다 (private-ticket).
-- 리뷰 `REQUEST_CHANGES`면 해당 implementer worker를 재기동해 수정 → 재리뷰. **wave의 모든 리뷰가 통과해야 다음 wave를 연다.**
+- 티켓별 구현 리뷰는 총 1회. `REQUEST_CHANGES`면 implementer가 수정하고 지적별 근거·테스트 출력으로 확인하며 재리뷰하지 않는다. 최초 verdict는 보존한다. 미해결 결함 또는 필수 테스트 실패 시 머지·다음 wave를 보류하고 보고한다. 상세 규칙은 `skills/private-feature/SKILL.md`의 "구현 리뷰 횟수 제한 및 회고"를 따른다.
 
 진행 보고는 `orca orchestration task-list --brief --json`을 도메인 × wave × 티켓 표로 사용자에게 중계한다. 게이트를 막는 실패는 즉시 보고한다.
 
@@ -288,9 +288,13 @@ Tw-<티켓ID>-R private-code-reviewer       (deps: [Tw-<티켓ID>])
 2. `gh pr create --base main` — 제목 `[티켓ID] - <type> : 제목`, 본문에 PRD·TDD 링크 + 변경 요약.
 3. PR URL을 `worker_done` body에 포함한다.
 
-리뷰 task(`Tw-*-R`)의 worker가 PR 재리뷰 후 p0~p3 전부 반영을 확인하면 `gh pr merge --squash --auto # p3-reflected`를 실행하고 티켓 브랜치를 삭제한다. `--no-verify`는 절대 쓰지 않는다.
+리뷰 task(`Tw-*-R`)의 1회 결과를 PR에 재사용한다. PR 재리뷰 없이 기존 지적별 수정 근거·테스트 출력으로 p0~p3 전부 반영을 확인하면 `gh pr merge --squash --auto # p3-reflected`를 실행하고 티켓 브랜치를 삭제한다. `--no-verify`는 절대 쓰지 않는다.
 
 **`main` 머지 = dev 배포** — 여기까지가 이 파이프라인의 범위다.
+
+## 구현 리뷰 회고
+
+완료 보고 전 `RETRO.md`에 티켓별 리뷰 시작·종료 시각, 소요 시간(미측정이면 미측정), 실행 횟수(최대 1), 최초 verdict, 지적·수정·검증·미해결 항목, 지연 원인과 예방 지침 및 반영 파일을 기록한다. 미해결 결함은 회고만으로 종결하지 않는다.
 
 ## prod 배포 (별도 요청 시)
 

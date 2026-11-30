@@ -217,6 +217,34 @@ with tempfile.TemporaryDirectory() as tmp:
 
     del os.environ["HARNESS_CODEX_USAGE_PERCENT"]
 
+# ── 4. 모델 사용 불가 자동 전환 ───────────────────────────────────────────────
+print("runtime failure failover")
+
+for text in ["The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account.",
+             '{"codex_error_info": "model_not_found"}',
+             "Error running remote compact task: model_not_found"]:
+    check(f"모델 사용 불가로 분류: {text[:40]}", h.classify_runtime_failure(text) == "model_unavailable")
+for text in ["BUILD FAILED in 1m", "AssertionError at Spec.kt:85", ""]:
+    check(f"일반 실패는 분류하지 않는다: {text[:20]!r}", h.classify_runtime_failure(text) is None)
+
+with tempfile.TemporaryDirectory() as tmp:
+    graph = {"id": "test", "nodes": list(GRAPH_NODES.values())}
+    state8 = fresh_state()
+    state8["nodes"]["impl-be"]["role"] = "implement.be"
+    switched = h.failover_on_runtime_failure(
+        state8, roles, "design-be", "model_not_found: gpt-6.1-sol is not supported", "design.be")
+    check("codex 노드의 모델 오류는 fallback 프로파일로 즉시 전환한다",
+          switched is True and state8["profile"] == "claude-only", f"profile={state8['profile']}")
+    check("전환은 사용자 게이트 없이 journal 에 남는다",
+          (state8.get("budget_gate") or {}).get("status") != "pending")
+    state9 = fresh_state()
+    check("일반 실패는 전환하지 않는다",
+          h.failover_on_runtime_failure(state9, roles, "design-be", "BUILD FAILED", "design.be") is False
+          and state9["profile"] == "cross-review")
+    state10 = fresh_state("claude-only")
+    check("이미 fallback 프로파일이면 다시 전환하지 않는다",
+          h.failover_on_runtime_failure(state10, roles, "design-be", "model_not_found", "design.be") is False)
+
 print()
 if failures:
     print(f"실패 {len(failures)}건: {', '.join(failures)}")

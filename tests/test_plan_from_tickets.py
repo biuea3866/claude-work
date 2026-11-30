@@ -215,39 +215,121 @@ plan9 = b.plan_from_tickets(d9)
 problems9 = h.validate_result("contracts/design-doc.schema.json", plan9)
 check("같은 wave 교집합은 계약 검증에서 걸린다", problems9 != [], str(problems9))
 
-print("── 실제 자동매매봇 티켓 ──")
+print("── SYNTHETIC 18-ticket contract fixture ──")
 
-REAL = os.path.expanduser(
-    "~/Desktop/dpdpdndn/프로젝트/주식앱/자동매매봇/Tickets")
-if os.path.isdir(REAL):
-    real = b.plan_from_tickets(REAL)
-    check("티켓 19개 중 18개 수집 (_분해-DAG 제외)", len(real["tickets"]) == 18,
-          str(len(real["tickets"])))
-    widths = [len(w["ticket_ids"]) for w in real["waves"]]
-    # 티켓 md 의 `## 의존` 이 정본이다 (rules/private-ticket.md). 분해 DAG 문서의 선언값이
-    # 아니라 실제 의존에서 계산한다 — 문서가 BE-11 을 자기 의존(BE-10)과 같은 wave 에 둔
-    # 오류가 이 검사로 드러났다.
-    check("선행 wave 2개는 문서와 일치", widths[:2] == [2, 8], str(widths))
-    wave_of = {tid: w["index"] for w in real["waves"] for tid in w["ticket_ids"]}
-    real_by2 = {t["id"]: t for t in real["tickets"]}
-    # 어느 티켓도 자기 의존과 같은(또는 앞선) wave 에 있을 수 없다.
-    violations = [(tid, dep) for tid, spec in real_by2.items()
-                  for dep in spec["depends_on"] if wave_of[dep] >= wave_of[tid]]
-    check("의존이 항상 앞 wave 에 온다", violations == [], str(violations))
-    check("BE-11 은 BE-10 보다 뒤 wave", wave_of["BE-11"] > wave_of["BE-10"],
-          f"BE-10 w{wave_of['BE-10']} / BE-11 w{wave_of['BE-11']}")
-    real_by = {t["id"]: t for t in real["tickets"]}
-    check("DB-01 → implement.mysql", real_by["DB-01"]["role"] == "implement.mysql",
-          real_by["DB-01"]["role"])
-    check("BE 전량 → implement.be",
-          all(t["role"] == "implement.be" for t in real["tickets"] if t["id"].startswith("BE")))
-    check("전 티켓에 소유 경로",
-          all(t["files_touched"] for t in real["tickets"]),
-          str([t["id"] for t in real["tickets"] if not t["files_touched"]]))
-    problems = h.validate_result("contracts/design-doc.schema.json", real)
-    check("실제 티켓이 계약 통과", problems == [], str(problems))
-else:
-    print(f"  skip 실제 티켓 디렉토리 없음 — {REAL}")
+# Authored from the regression requirements, NOT a historical product snapshot.
+# Literal dependencies and ownership exercise the contract independently of HOME.
+representative = os.path.join(TMP, "synthetic-18")
+os.makedirs(representative)
+fixture_rows = [
+    ("DB-01", [], "db/schema.sql"),
+    ("BE-01", [], "domain/contract.kt"),
+    ("BE-02", ["BE-01", "DB-01"], "domain/two.kt"),
+    ("BE-03", ["BE-01", "DB-01"], "domain/three.kt"),
+    ("BE-04", ["BE-01"], "domain/four.kt"),
+    ("BE-05", ["BE-01"], "domain/five.kt"),
+    ("BE-06", ["BE-01"], "domain/six.kt"),
+    ("BE-07", ["BE-01"], "domain/seven.kt"),
+    ("BE-08", ["BE-01"], "domain/eight.kt"),
+    ("BE-09", ["BE-01"], "domain/nine.kt"),
+    ("BE-10", ["BE-02"], "app/ten.kt"),
+    ("BE-11", ["BE-02", "BE-10"], "app/eleven.kt"),
+    ("BE-12", ["BE-03"], "app/twelve.kt"),
+    ("BE-13", ["BE-04"], "app/thirteen.kt"),
+    ("BE-14", ["BE-05"], "app/fourteen.kt"),
+    ("BE-15", ["BE-06"], "app/fifteen.kt"),
+    ("BE-16", ["BE-07"], "app/sixteen.kt"),
+    ("BE-17", ["BE-08"], "app/seventeen.kt"),
+]
+for ticket_id, dependencies, owned_path in fixture_rows:
+    write_ticket(representative, f"{ticket_id}-contract.md",
+                 f"[{ticket_id}] Synthetic contract", dependencies,
+                 "Flyway schema" if ticket_id == "DB-01" else "Contract fixture")
+write_dag(representative, [(tid, path) for tid, _, path in fixture_rows])
+
+real = b.plan_from_tickets(representative)
+check("티켓 19개 중 18개 수집 (_분해-DAG 제외)", len(real["tickets"]) == 18,
+      str(len(real["tickets"])))
+widths = [len(w["ticket_ids"]) for w in real["waves"]]
+# 티켓 md 의 `## 의존` 이 정본이다 (rules/private-ticket.md). 분해 DAG 문서의 선언값이
+# 아니라 실제 의존에서 계산한다 — 문서가 BE-11 을 자기 의존(BE-10)과 같은 wave 에 둔
+# 오류가 이 검사로 드러났다.
+check("선행 wave 2개는 문서와 일치", widths[:2] == [2, 8], str(widths))
+wave_of = {tid: w["index"] for w in real["waves"] for tid in w["ticket_ids"]}
+real_by2 = {t["id"]: t for t in real["tickets"]}
+# 어느 티켓도 자기 의존과 같은(또는 앞선) wave 에 있을 수 없다.
+violations = [(tid, dep) for tid, spec in real_by2.items()
+              for dep in spec["depends_on"] if wave_of[dep] >= wave_of[tid]]
+check("의존이 항상 앞 wave 에 온다", violations == [], str(violations))
+check("BE-11 은 BE-10 보다 뒤 wave", wave_of["BE-11"] > wave_of["BE-10"],
+      f"BE-10 w{wave_of['BE-10']} / BE-11 w{wave_of['BE-11']}")
+real_by = {t["id"]: t for t in real["tickets"]}
+check("DB-01 → implement.mysql", real_by["DB-01"]["role"] == "implement.mysql",
+      real_by["DB-01"]["role"])
+check("BE 전량 → implement.be",
+      all(t["role"] == "implement.be" for t in real["tickets"] if t["id"].startswith("BE")))
+check("전 티켓에 소유 경로",
+      all(t["files_touched"] for t in real["tickets"]),
+      str([t["id"] for t in real["tickets"] if not t["files_touched"]]))
+problems = h.validate_result("contracts/design-doc.schema.json", real)
+check("합성 티켓이 계약 통과", problems == [], str(problems))
+
+# Synthetic reproductions of two authentic failure shapes; historical bytes remain
+# immutable in provider-free-verification/context/history and are not repaired here.
+negative = os.path.join(TMP, "missing-edge")
+os.makedirs(negative)
+write_ticket(negative, "BE-02-source.md", "[BE-02] Source", [])
+write_ticket(negative, "BE-10-source.md", "[BE-10] Source", ["BE-02"])
+write_ticket(negative, "BE-11-source.md", "[BE-11] Source", ["BE-02"])
+write_dag(negative, [("BE-02", "a.kt"), ("BE-10", "b.kt"), ("BE-11", "c.kt")])
+negative_plan = b.plan_from_tickets(negative)
+negative_by_id = {t["id"]: t for t in negative_plan["tickets"]}
+check("missing BE-10 edge is never invented",
+      negative_by_id["BE-11"]["depends_on"] == ["BE-02"])
+negative_waves = {tid: w["index"] for w in negative_plan["waves"] for tid in w["ticket_ids"]}
+check("actual equal dependencies yield the same wave",
+      negative_waves["BE-10"] == negative_waves["BE-11"])
+write_ticket(negative, "BE-23-source.md", "[BE-23] Source", [])
+expect_fail("missing BE-23 ownership raises TicketError",
+            lambda: b.plan_from_tickets(negative), "BE-23: 소유 경로")
+
+print("── Concurrent synthetic 18-ticket fixture ──")
+
+REAL = os.path.join(TMP, "self-contained-tickets")
+os.makedirs(REAL)
+ids = ["DB-01"] + [f"BE-{n:02d}" for n in range(1, 18)]
+rows = ["| 티켓 | 수정 파일 범위 |", "|---|---|"]
+for tid in ids:
+    deps = [] if tid in ("DB-01", "BE-01") else (["BE-01"] if tid <= "BE-09" else ["BE-10"] if tid == "BE-11" else ["BE-02"])
+    write_ticket(REAL, tid + "-fixture.md", f"[{tid}] fixture", deps, body="implement.mysql" if tid == "DB-01" else "implement.be")
+    rows.append(f"| {tid} | `fixture/{tid}/` |")
+open(os.path.join(REAL, "_분해-DAG.md"), "w").write("\n".join(rows))
+real = b.plan_from_tickets(REAL)
+check("concurrent: 티켓 19개 중 18개 수집 (_분해-DAG 제외)", len(real["tickets"]) == 18,
+      str(len(real["tickets"])))
+widths = [len(w["ticket_ids"]) for w in real["waves"]]
+# 티켓 md 의 `## 의존` 이 정본이다 (rules/private-ticket.md). 분해 DAG 문서의 선언값이
+# 아니라 실제 의존에서 계산한다 — 문서가 BE-11 을 자기 의존(BE-10)과 같은 wave 에 둔
+# 오류가 이 검사로 드러났다.
+check("concurrent: 선행 wave 2개는 문서와 일치", widths[:2] == [2, 8], str(widths))
+wave_of = {tid: w["index"] for w in real["waves"] for tid in w["ticket_ids"]}
+real_by2 = {t["id"]: t for t in real["tickets"]}
+# 어느 티켓도 자기 의존과 같은(또는 앞선) wave 에 있을 수 없다.
+violations = [(tid, dep) for tid, spec in real_by2.items()
+              for dep in spec["depends_on"] if wave_of[dep] >= wave_of[tid]]
+check("concurrent: 의존이 항상 앞 wave 에 온다", violations == [], str(violations))
+check("concurrent: BE-11 은 BE-10 보다 뒤 wave", wave_of["BE-11"] > wave_of["BE-10"],
+      f"BE-10 w{wave_of['BE-10']} / BE-11 w{wave_of['BE-11']}")
+real_by = {t["id"]: t for t in real["tickets"]}
+check("concurrent: DB-01 → implement.mysql", real_by["DB-01"]["role"] == "implement.mysql",
+      real_by["DB-01"]["role"])
+check("concurrent: BE 전량 → implement.be",
+      all(t["role"] == "implement.be" for t in real["tickets"] if t["id"].startswith("BE")))
+check("concurrent: 전 티켓에 소유 경로",
+      all(t["files_touched"] for t in real["tickets"]),
+      str([t["id"] for t in real["tickets"] if not t["files_touched"]]))
+problems = h.validate_result("contracts/design-doc.schema.json", real)
+check("concurrent: 실제 티켓이 계약 통과", problems == [], str(problems))
 
 print("── CLI: harness plan from-tickets ──")
 
@@ -326,11 +408,13 @@ h.errors.clear()
 
 print("── seed 후 run wave 가 티켓을 잡는다 ──")
 
+fixture_repo = os.path.join(TMP, "repo")
+subprocess.run(["git", "init", fixture_repo], check=True, capture_output=True)
 state = h.load_state()
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
     rc = h.dispatch_wave(state, h.load(state["graph"]), h.load("roles.json"),
-                         repo=ROOT, plan_only=True)
+                         repo=fixture_repo, plan_only=True)
 wave_out = buf.getvalue()
 check("fanout 전개 후 계획 산출", rc == 0, f"{rc} / {wave_out[:300]}")
 check("티켓 수 보고", f"티켓 {len(plan_real['tickets'])}개" in wave_out, wave_out[:300])

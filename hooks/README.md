@@ -13,7 +13,7 @@
 
 마커는 **레포에 커밋**해 둔다 — 에이전트가 만드는 격리 worktree 체크아웃에도 있어야 훅이 동작한다.
 
-## 등록된 훅 (16개)
+## 등록된 훅 (17개)
 
 ### 전역 가드 (10개)
 
@@ -30,7 +30,7 @@
 | `private-friction-bind.sh` | PostToolUse | `Bash` | `harness run new` 출력·`harness-feedback bind <run-id>` 를 보고 세션↔run 바인딩 (`runs/.sessions/`, TTL 7일) | — |
 | `private-friction-log.sh` | UserPromptSubmit | — | 바인딩된 세션의 사용자 프롬프트를 `runs/<run-id>/FRICTION.jsonl` 에 적재 — `/private-feature` 작업 정리 축 B 의 입력 | — |
 
-### 개인 프로젝트 전용 (마커 필요, 6개)
+### 개인 프로젝트 전용 (마커 필요, 7개)
 
 | 파일 | 시점 | matcher | 동작 | 차단? |
 |---|---|---|---|---|
@@ -38,6 +38,7 @@
 | `private-block-destructive.sh` | PreToolUse | `Bash` | FLUSHALL/FLUSHDB · DROP TABLE/DATABASE · TRUNCATE · kafka-topics --delete · git push --force 차단. 우회: `# destructive-confirmed` | ✅ |
 | `private-push-test.sh` | PreToolUse | `Bash` | `git push` 전 테스트 통과 확인 강제. 우회: `# tests-passed` | ✅ |
 | `private-auto-merge-gate.sh` | PreToolUse | `Bash` | `gh pr merge` 는 private-code-reviewer 재리뷰에서 p0~p3 반영 확인 후에만. 우회: `# p3-reflected` | ✅ |
+| `private-autonomous-continue.sh` | Stop | — | "다음은/이어서 ~하겠습니다"로 끝나는 턴 종료를 막고 같은 턴에서 착수시킨다. 질문·결정 요청·완료 선언·재진입은 통과. 본체 `lib/autonomous_continue.py` | ✅ |
 | `private-prod-deploy-gate.sh` | PreToolUse | `Bash` | `docker compose` prod 배포는 private-qa verdict PASS 후에만. 우회: `# qa-passed` | ✅ |
 | `private-tdd-first-reminder.sh` | PostToolUse | `Edit\|Write\|MultiEdit` | 프로덕션 소스 수정 시 대응 테스트 부재를 감지해 RED 먼저 리마인더 주입 | — |
 
@@ -94,3 +95,7 @@ for f in hooks/*.sh; do bash -n "$f" && echo "OK $f" || echo "FAIL $f"; done
 # 매치 sanity check (예시)
 echo '{"tool_name":"Bash","tool_input":{"command":"cat .env"}}' | hooks/private-block-env-read.sh && echo "통과(이상)" || echo "차단(정상)"
 ```
+
+## 외부 관리 훅
+
+`herdr-agent-state.sh`는 외부 Herdr/Orca 상태 보고 훅이며 설치된 환경에만 존재합니다. 하네스 게이트가 아니며 공급자 파일을 수정하거나 배포하지 않습니다.

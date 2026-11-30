@@ -1,17 +1,12 @@
 #!/usr/bin/env python3
-"""codex 어댑터 — policy.json → ~/.codex/AGENTS.md + hooks.json (+ config.toml 제안)
-
-안전 원칙 (capabilities.json 의 unowned 참조):
-  - config.toml 은 하네스가 소유하지 않는다. 제안 fragment만 .out/ 에 출력하고 절대 적용하지 않는다.
-  - hooks.json 의 matcher 지원이 미확인이므로 matcher 를 넣지 않는다.
-    matcher 에 의존하던 게이트는 스크립트 자체 가드가 검증되기 전까지 --install 대상에서 제외된다.
-  - skills 는 디렉토리 통째가 아니라 항목 단위로 링크한다 (기존 외부 스킬 보존).
+"""Codex projection: preserve unowned config/hooks/links; native bridge plus fallbacks.
+See NATIVE.md for measured coverage, trust prerequisites and installation.
 """
-import json, os, shutil, sys, datetime
+import json, os, shutil, sys, datetime, shlex
 
-HARNESS = os.path.expanduser("~/.harness")
+HARNESS = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 OUT = os.path.join(HARNESS, "adapters/codex/.out")
-CODEX = os.path.expanduser("~/.codex")
+CODEX = os.path.expanduser(os.environ.get("CODEX_HOME", "~/.codex"))
 TARGET_HOOKS = os.path.join(CODEX, "hooks.json")
 TARGET_AGENTS = os.path.join(CODEX, "AGENTS.md")
 MARKER = os.path.join(CODEX, ".harness-build.json")
@@ -28,8 +23,20 @@ def load(path, default=None):
 
 def build_hooks(policy):
     """matcher 없이 등록 가능한 게이트만 생성. matcher 의존 게이트는 보류 목록으로 반환."""
-    existing = (load(TARGET_HOOKS, {}) or {}).get("hooks", {})
-    preserved = {ev: entries for ev, entries in existing.items() if entries}
+    document = load(TARGET_HOOKS, {}) or {}
+    existing = document.get("hooks", {})
+    preserved = {}
+    owned_command = "python3 " + shlex.quote(HARNESS + "/adapters/codex/native.py")
+    owned_commands = {owned_command} | {
+        f"{HARNESS}/hooks/{os.path.basename(g['script'])}"
+        for g in policy.get("gates", [])
+    }
+    for event, entries in existing.items():
+        preserved[event] = []
+        for entry in entries:
+            kept = [h for h in entry.get("hooks", []) if h.get("command") not in owned_commands]
+            if kept:
+                preserved[event].append(dict(entry, hooks=kept))
 
     registered, deferred = {}, []
     for gate in policy.get("gates", []):
@@ -43,6 +50,9 @@ def build_hooks(policy):
             "timeout": 30,
         })
 
+    registered.setdefault("PreToolUse", []).append({
+        "type": "command", "command": "python3 " + shlex.quote(HARNESS + "/adapters/codex/native.py"),
+        "timeout": 30})
     result = {}
     for event in sorted(set(registered) | set(preserved)):
         entries = []
@@ -50,7 +60,7 @@ def build_hooks(policy):
             entries.append({"hooks": registered[event]})
         entries.extend(preserved.get(event, []))
         result[event] = entries
-    return {"hooks": result}, deferred, sum(len(v) for v in preserved.values())
+    return dict(document, hooks=result), deferred, sum(len(v) for v in preserved.values())
 
 
 def build_agents_md(policy, deferred):
@@ -80,7 +90,7 @@ def build_agents_md(policy, deferred):
     ]
     if deferred:
         lines += [
-            f"게이트 {len(deferred)}개가 **훅으로 등록되지 않았습니다** (툴 필터 지원 미확인).",
+            f"게이트 {len(deferred)}개는 범용 자동 강제가 검증되지 않았습니다. Native bridge는 patch convention/secret 검사와 shell env/destructive 검사만 수행합니다.",
             "아래 게이트는 해당 작업 직전에 `fallback` 절차로 대체해야 합니다.",
             "`blocking`은 스크립트를 직접 실행해 exit code를 확인하고, `ask`는 사용자 승인 단계를 넣습니다.",
             "",
@@ -114,6 +124,15 @@ def build_config_suggestion(policy):
     )
 
 
+def link_items(source, target):
+    os.makedirs(target, exist_ok=True)
+    for name in sorted(os.listdir(source)):
+        src, dst = os.path.join(source, name), os.path.join(target, name)
+        if os.path.lexists(dst):
+            continue  # Includes foreign/dangling symlinks; never replace unowned items.
+        os.symlink(src, dst)
+
+
 def main():
     install = "--install" in sys.argv
     policy = load(os.path.join(HARNESS, "policy.json"))
@@ -133,7 +152,7 @@ def main():
         f.write(build_config_suggestion(policy))
 
     registered_n = sum(len(e.get("hooks", [])) for ev in hooks["hooks"].values() for e in ev)
-    print(f"[codex] 훅 등록 {registered_n - preserved_n}개 / 보류 {len(deferred)}개 (matcher 지원 미확인) "
+    print(f"[codex] 훅 등록 {registered_n - preserved_n}개 / 보류 {len(deferred)}개 (native bridge + remaining procedural fallbacks) "
           f"/ 기존 보존 {preserved_n}개")
     print(f"[codex] config.toml 은 적용 대상 아님 — 제안 fragment만 출력")
 
@@ -141,6 +160,7 @@ def main():
         print(f"[codex] 드라이런 — 산출물: {OUT}  (적용하려면 --install)")
         return 0
 
+    os.makedirs(CODEX, exist_ok=True)
     for target, content in ((TARGET_HOOKS, json.dumps(hooks, indent=2, ensure_ascii=False) + "\n"),
                             (TARGET_AGENTS, agents_md)):
         if os.path.exists(target):
@@ -149,22 +169,9 @@ def main():
             f.write(content)
         print(f"[codex] 적용: {target}")
 
-    # skills 항목 단위 링크 — 기존 비하네스 스킬은 건드리지 않는다
-    skills_dir = os.path.join(CODEX, "skills")
-    os.makedirs(skills_dir, exist_ok=True)
-    linked = 0
-    for name in sorted(os.listdir(os.path.join(HARNESS, "skills"))):
-        src, dst = os.path.join(HARNESS, "skills", name), os.path.join(skills_dir, name)
-        if os.path.islink(dst):
-            if os.readlink(dst) == src:
-                continue
-            os.unlink(dst)
-        elif os.path.exists(dst):
-            print(f"[codex] 건너뜀(실파일 존재): {dst}")
-            continue
-        os.symlink(src, dst)
-        linked += 1
-    print(f"[codex] skills 심링크 {linked}개 생성")
+    link_items(os.path.join(HARNESS, "skills"), os.path.join(CODEX, "skills"))
+    # Markdown rules are guidance only; preserve native execution rules/default.rules.
+    link_items(os.path.join(HARNESS, "rules"), os.path.join(CODEX, "harness-rules"))
 
     with open(MARKER, "w") as f:
         json.dump({

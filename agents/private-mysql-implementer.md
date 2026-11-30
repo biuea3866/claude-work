@@ -81,3 +81,7 @@ BE 티켓과 함께 주어지면 **스키마가 선행 산출물**이다 — BE 
 ### 후속
 - {BE 반영 필요 사항 (Entity 컬럼 추가 등), 사용자 확인 대기 항목}
 ```
+
+## 사용자 명시 규칙 필수 점검
+
+작업 시작 전에 `~/.harness/rules/private-be-code-convention.md`의 "사용자 명시 규칙"과 "자동 검사 범위와 수동 확인"을 읽는다. 구현 첫 줄부터 적용하며 리뷰 직전 보정으로 미루지 않는다. 본문 FQCN/import alias, production 일반 조회의 JPA/QueryDSL 사용과 bulk 예외 근거, presentation Filter 별도 파일, 한글 소스 주석·DB COMMENT·새 커밋·최종 squash를 전체 파일·SQL·호출부에서 확인하고 결과를 기록한다. 스키마 검증용 테스트 raw JDBC와 production 조회를 구분하며 검사기가 지원하지 않는 구조는 수동 확인한다. 사용자 지시는 설계·기존 선례보다 우선한다.

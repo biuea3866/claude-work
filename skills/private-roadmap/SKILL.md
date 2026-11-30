@@ -24,6 +24,7 @@ roles: [research.market, research.cross, research.verify, idea.generate, idea.cr
 - `codex exec` 는 별도 세션이라 컨텍스트를 물려받지 않는다 — **입력 파일 경로·산출 경로·mode·출력 형식을 프롬프트에 전부 적는다.** 산출물은 파일로 받는다.
 - invoke 의 `<worktree>` 는 `<run-dir>` 이다 — codex 샌드박스(workspace-write)는 `-C` 밖에 쓰지 못한다. PRD 단계는 PRD 저장 디렉토리(카테고리 루트)를 넘긴다.
 - **A‖B 단계는 한 메시지에서 동시 실행**한다 (claude 는 Agent, codex 는 background Bash). 한쪽이 끝나기를 기다렸다 다른 쪽을 부르면 독립성은 유지돼도 병렬이 깨진다.
+- **codex 백그라운드 실행 규칙** — `run_in_background` 로 띄운 Bash 의 **foreground 프로세스가 `codex exec` 자체**여야 한다. 안에서 `&` 로 다시 띄우면 바깥 셸이 즉시 끝나 "completed" 알림이 시작 직후 오고, 실제 완료 때는 알림이 없다 (2026-10-16 사고). 명령은 `codex exec ... - < prompt.md > codex.log 2>&1` 처럼 stdin 을 파일로 주고(프롬프트를 파이프하면 `{ cat ...; } | codex exec ... -` 도 foreground 로 유지), 끝에 `&` 를 붙이지 않는다. 한 메시지에서 Bash 를 여러 개 호출하면 병렬이다.
 - A‖B 산출물은 **서로에게 넘기지 않는다** — 교차 검증 단계 전까지 독립이어야 편향이 드러난다.
 - 이후 단계(리뷰·PRD 작성)에는 조사 원문 대신 `04-roadmap-summary.md` 를 넘긴다 — 컨텍스트 예산.
 - 런타임 예산 게이트(codex 주간 80%)가 뜨면 멈추고 사용자에게 묻는다. 전환하면 A‖B·교차 리뷰가 같은 런타임이 되어 이 파이프라인의 전제가 약해진다는 점을 함께 보고한다.

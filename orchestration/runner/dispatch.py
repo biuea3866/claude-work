@@ -19,6 +19,8 @@ import shlex
 import subprocess
 import sys
 import time
+from typing import NamedTuple
+from pathlib import Path
 
 # 형제 모듈 import 가 __pycache__ 를 남기지 않게 한다 — 컴파일 산출물은 소스 절대경로를
 # 품어서 "머신 절대경로 비의존" rubric 검사를 깨뜨린다 (gitignore 돼도 파일시스템엔 남는다).
@@ -27,6 +29,7 @@ _prior_bytecode = sys.dont_write_bytecode
 sys.dont_write_bytecode = True
 try:
     import adapter as ad  # noqa: E402
+    import load_receipt as lc  # noqa: E402
 finally:
     sys.dont_write_bytecode = _prior_bytecode
 
@@ -63,6 +66,8 @@ def build_prompt(spec: dict, variables: dict) -> str:
     codex 는 서브에이전트 개념이 없어 페르소나를 프롬프트로 주입해야 한다. claude 헤드리스도
     같은 경로를 쓴다 — 런타임마다 다른 조립을 하면 산출물이 런타임에 따라 달라진다.
     """
+    if variables.get('load_contract_index') and spec.get('role') in lc.BASE:
+        return indexed_bundle(spec, variables).payload.decode('utf-8')
     sections: list[str] = []
     node_id = spec.get("id", "?")
 
@@ -119,6 +124,94 @@ def build_prompt(spec: dict, variables: dict) -> str:
     return "\n\n".join(sections)
 
 
+class PromptBundle(NamedTuple):
+    """독립 승인 원문과 전송 바이트를 함께 보존하는 검증 번들."""
+    payload: bytes
+    receipt: dict
+    body: bytes
+    context_bytes: bytes
+    approved_inputs: dict
+
+
+def build_prompt_bundle(spec: dict, variables: dict, approved_inputs: dict,
+                        harness_root) -> PromptBundle:
+    try:
+        body_path, context_path = Path(approved_inputs['body']['path']), Path(approved_inputs['context']['path'])
+        body, context_bytes = body_path.read_bytes(), context_path.read_bytes()
+        lc.check_approved_inputs(body, context_bytes, approved_inputs, approved_inputs.get('entry_identity'),
+                                 body_path=body_path, context_path=context_path)
+        context = lc.parsed(context_bytes)
+        ticket = spec.get('ticket') or approved_inputs.get('ticket')
+        lc.require(isinstance(ticket, dict) and context.get('role') == spec.get('role'))
+        lc.require(set(context.get('files_touched', [])) == set(ticket.get('files_touched', [])))
+        payload, receipt = lc.assemble(body, context_bytes, Path(harness_root))
+        return PromptBundle(payload, receipt, body, context_bytes, approved_inputs)
+    except (lc.LoadContractError, OSError, ValueError, TypeError, KeyError) as error:
+        fail(getattr(error, 'code', 'INPUT_INVALID'))
+
+
+def contract_role(spec):
+    role = spec.get('role')
+    known = json.loads((Path(ad.HARNESS) / 'roles.json').read_text())['roles']
+    lc.require((not role or role in known) and (role or not spec.get('ticket')))
+    return role in lc.BASE
+
+
+def source_authority(context, harness_root, pins):
+    sources = lc.select_sources(context, harness_root) + lc.contextual_sources(context)
+    actual = {str(item.path.relative_to(harness_root.resolve())) if item.origin == 'global'
+              else str(item.path): lc.sha(item.raw) for item in sources}
+    lc.require(actual == pins, 'SOURCE_AUTHORITY_MISMATCH')
+
+
+def indexed_bundle(spec, variables, out_dir=None):
+    try:
+        path, pin = variables.get('load_contract_index'), variables.get('load_contract_index_sha256')
+        lc.require(path and lc.digest_valid(pin), 'AUTHORITY_REQUIRED')
+        raw = Path(path).read_bytes()
+        lc.require(lc.sha(raw) == pin, 'APPROVAL_INDEX_TAMPER')
+        entry = lc.parsed(raw)['entries'][spec['id']]
+        root = Path(entry['harness_root']).resolve()
+        lc.require(root == Path(ad.HARNESS).resolve(), 'SOURCE_AUTHORITY_MISMATCH')
+        approved = dict(entry['approved_inputs'], _source_pins=entry['source_pins'])
+        identity = approved['entry_identity']
+        lc.require(identity['node'] == spec['id'] and identity['attempt'] == 1)
+        if out_dir is not None:
+            lc.require(identity['run'] == Path(out_dir).name)
+        if not spec.get('ticket'):
+            approved['ticket'] = entry['ticket']
+        bundle = build_prompt_bundle(spec, variables, approved, root)
+        source_authority(lc.parsed(bundle.context_bytes), root, entry['source_pins'])
+        return bundle
+    except (lc.LoadContractError, OSError, ValueError, TypeError, KeyError) as error:
+        fail(getattr(error, 'code', 'AUTHORITY_REQUIRED'))
+
+
+def checked_prompt(spec, prompt, attempt, bundle, approved, body_path, context_path, root, receipt_path):
+    if not contract_role(spec):
+        return None
+    lc.require(approved is not None and body_path is not None and context_path is not None, 'AUTHORITY_REQUIRED')
+    body, context_bytes = Path(body_path).read_bytes(), Path(context_path).read_bytes()
+    identity = dict(approved['entry_identity'], node=spec['id'], attempt=attempt)
+    lc.check_approved_inputs(body, context_bytes, approved, identity,
+                             body_path=body_path, context_path=context_path)
+    if bundle is None:
+        lc.require(receipt_path is not None, 'AUTHORITY_REQUIRED')
+        bundle = PromptBundle(prompt.encode('utf-8'), lc.parsed(Path(receipt_path).read_bytes()),
+                              body, context_bytes, approved)
+    lc.require(bundle.approved_inputs == approved and bundle.body == body
+               and bundle.context_bytes == context_bytes, 'APPROVAL_MISMATCH')
+    lc.require(prompt.encode('utf-8') == bundle.payload, 'PAYLOAD_TAMPER')
+    context = lc.parsed(context_bytes)
+    ticket = spec.get('ticket') or approved.get('ticket')
+    lc.require(ticket and context['role'] == spec['role']
+               and set(context['files_touched']) == set(ticket.get('files_touched', [])))
+    if '_source_pins' in approved:
+        source_authority(context, Path(root), approved['_source_pins'])
+    lc.verify(bundle.payload, bundle.receipt, body, context_bytes, Path(root))
+    return bundle.payload
+
+
 def extract_json_object(text: str) -> dict:
     """모델 응답에서 JSON 객체를 추출한다. 코드펜스·머리말·잡음 줄을 허용한다.
 
@@ -159,8 +252,17 @@ def _node_dir(out_dir: str, node_id: str) -> str:
     return path
 
 
-def execute_attempt(spec, adapter, out_dir, prompt, attempt) -> dict:
+def execute_attempt(spec, adapter, out_dir, prompt, attempt, *, prompt_bundle=None,
+                    approved_inputs=None, body_path=None, context_path=None,
+                    harness_root=None, receipt_path=None) -> dict:
     """노드를 1회 실행한다. 감지용 원문은 `_scan` 키로 함께 돌려준다 (호출부가 제거)."""
+    try:
+        raw_prompt = checked_prompt(spec, prompt, attempt, prompt_bundle, approved_inputs,
+                                    body_path, context_path, harness_root or Path(ad.HARNESS), receipt_path)
+    except (lc.LoadContractError, OSError, ValueError, TypeError, KeyError) as error:
+        return {'id': spec['id'], 'runtime': adapter['id'], 'status': 'failed', '_scan': '',
+                'exit_code': 3 if isinstance(error, OSError) else 2,
+                'error': getattr(error, 'code', 'INPUT_INVALID')}
     node_id = spec["id"]
     node_dir = _node_dir(out_dir, node_id)
     out_path = os.path.join(node_dir, "result.json")
@@ -173,13 +275,17 @@ def execute_attempt(spec, adapter, out_dir, prompt, attempt) -> dict:
     if os.path.exists(out_path):
         os.unlink(out_path)
 
+    if raw_prompt is not None and adapter['prompt_delivery'] == 'argv' and sys.getfilesystemencoding().lower().replace('-', '') != 'utf8':
+        return {'id': node_id, 'runtime': adapter['id'], 'status': 'failed', 'exit_code': 2,
+                'error': 'TRANSPORT_UNSUPPORTED', '_scan': ''}
     command = ad.build_command(spec, adapter, out_path, cwd)
     env = ad.build_env(adapter)
     stdin_data = ""
+    binary = raw_prompt is not None and adapter["prompt_delivery"] == "stdin"
     if adapter["prompt_delivery"] == "argv":
         command = command + [prompt]
     else:
-        stdin_data = prompt
+        stdin_data = raw_prompt if binary else prompt
 
     def append_log(body: str):
         with open(log_path, "a") as handle:
@@ -190,7 +296,7 @@ def execute_attempt(spec, adapter, out_dir, prompt, attempt) -> dict:
 
     try:
         completed = subprocess.run(command, input=stdin_data, capture_output=True,
-                                   text=True, cwd=cwd, timeout=timeout, env=env)
+                                   text=not binary, cwd=cwd, timeout=timeout, env=env)
     except FileNotFoundError:
         append_log(f"CLI 없음: {command[0]}\ncommand: {shlex.join(command)}\n")
         return {**base, "status": "failed", "_scan": "",
@@ -201,6 +307,9 @@ def execute_attempt(spec, adapter, out_dir, prompt, attempt) -> dict:
         return {**base, "status": "timeout", "_scan": "",
                 "duration_s": round(time.monotonic() - started, 1)}
 
+    if binary:
+        completed.stdout = completed.stdout.decode('utf-8', errors='strict')
+        completed.stderr = completed.stderr.decode('utf-8', errors='strict')
     duration = round(time.monotonic() - started, 1)
     append_log(f"command: {shlex.join(command)}\n\n--- stdout ---\n{completed.stdout}\n"
                f"--- stderr ---\n{completed.stderr}\n")
@@ -256,8 +365,20 @@ def run_node(spec: dict, adapters: dict, out_dir: str, variables: dict,
         fail(f"노드 '{node_id}': 런타임 '{spec['runtime']}' 어댑터가 없습니다 "
              f"(등록: {sorted(adapters)}).")
 
-    prompt = build_prompt(spec, variables)
+    bundle = indexed_bundle(spec, variables, out_dir) if contract_role(spec) else None
+    prompt = bundle.payload.decode('utf-8') if bundle else build_prompt(spec, variables)
     node_dir = _node_dir(out_dir, node_id)
+    approval_args = {}
+    if bundle:
+        approved = bundle.approved_inputs
+        approval_args = {'prompt_bundle': bundle, 'approved_inputs': approved,
+                         'body_path': Path(approved['body']['path']),
+                         'context_path': Path(approved['context']['path']), 'harness_root': Path(ad.HARNESS)}
+        (Path(node_dir) / 'task-spec.txt').write_bytes(bundle.payload)
+        (Path(node_dir) / 'receipt.json').write_text(json.dumps(bundle.receipt), encoding='utf-8')
+        (Path(node_dir) / 'body.txt').write_bytes(bundle.body)
+        (Path(node_dir) / 'context.json').write_bytes(bundle.context_bytes)
+
     with open(os.path.join(node_dir, "prompt.txt"), "w") as handle:
         handle.write(prompt)
     log_path = os.path.join(node_dir, "node.log")
@@ -270,7 +391,7 @@ def run_node(spec: dict, adapters: dict, out_dir: str, variables: dict,
     history: list[dict] = []
 
     while True:
-        result = execute_attempt(current, adapter, out_dir, prompt, len(tried))
+        result = execute_attempt(current, adapter, out_dir, prompt, len(tried), **approval_args)
         scan = result.pop("_scan", "")
         if result["status"] == "ok" or not failover:
             break
@@ -313,6 +434,8 @@ def run_wave(specs: list[dict], adapters: dict, out_dir: str, variables: dict,
     실패하면 이미 쓴 비용이 날아간다.
     """
     for spec in specs:
+        if contract_role(spec):
+            indexed_bundle(spec, variables, out_dir)
         build_prompt(spec, variables)
 
     if dry_run:

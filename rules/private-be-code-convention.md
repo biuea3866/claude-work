@@ -45,6 +45,29 @@ paths:
 | no-over-abstract-name | 도메인 의미가 없는 과도한 추상 네이밍 — 클래스·변수·메서드·테이블·컬럼에 `applications`·`event`·`suspend`·`data`·`info`·`item`·`type`·`status`·`process`·`handle` 같은 일반 명사 단독 사용 | 도메인 개념을 드러내는 이름 — `rentalApplications`/`membershipSuspension`/`RentalReturnedEvent`, 테이블 `rental_applications`, 컬럼 `suspended_reason`. "무엇의" 를 붙여 구체화 ([도메인 기반 네이밍](#도메인-기반-네이밍-과도한-추상화-금지)) |
 | no-bean-config-wiring | 도메인·애플리케이션 서비스(DomainService·UseCase)를 별도 `@Configuration` + `@Bean` 클래스(`~DomainServiceConfig.kt`·`~UseCaseConfig.kt`)로 수동 배선 | Spring 컴포넌트 스캔 — 클래스에 `@Service`(DomainService·UseCase)·`@Component`(그 외 빈) 직접 부착. 배선 전용 Config 클래스는 만들지 않는다 ([DI: 컴포넌트 스캔](#di--컴포넌트-스캔-configbean-배선-금지)) |
 | no-business-flow-in-infra | infrastructure 어댑터(`~RepositoryImpl`·`~GatewayImpl`)에 **비즈니스 흐름·다단계 쓰기 오케스트레이션·트랜잭션/원자성 관리**를 작성 — 예: 애그리게이트 자식 컬렉션을 수동 `delete-all + save-all` 시퀀스로 재작성하고 "원자성은 호출부 트랜잭션이 보장"을 주석/계약으로 떠넘김, 저장 중 조건 분기·계산으로 무엇을 쓸지 결정 | 애그리게이트는 **한 단위로 영속화** — JPA `@OneToMany(cascade, orphanRemoval)`로 매핑해 `repository.save(aggregate)` 한 번에 자식까지 반영. Infra는 **도메인↔영속 엔티티 매핑 + 단일 위임**만. 흐름·트랜잭션 경계·순서·조건은 application UseCase(`@Transactional`)·domain(DomainService/Entity)이 소유 ([Infra는 얇은 어댑터](#infrastructure는-얇은-어댑터-비즈니스-흐름-금지)) |
+| no-jpa-criteria | JPA Criteria API 사용 | [정본 경계](#criteria-api와-값-객체의-경계) |
+| pure-value-no-io | 값 객체의 I/O | [정본 경계](#criteria-api와-값-객체의-경계) |
+
+### Criteria API와 값 객체의 경계
+
+- **no-jpa-criteria**: `jakarta.persistence.criteria`·`javax.persistence.criteria`의 import(별칭·와일드카드 포함)와 완전 수식 참조를 금지한다. 조회는 JPA Repository 또는 QueryDSL CustomImpl을 사용한다. QueryDSL Predicate는 허용한다. 이 금지는 일반 import·alias 허용보다 우선한다.
+- **pure-value-no-io**: VO·Request·Prepared 값은 입력 검증·계산·변환만 수행한다. Repository/Gateway 의존 주입·보유·호출, DB·네트워크·파일 I/O를 금지한다. 콜백·확장 함수로 숨긴 I/O도 동일하다. 순수 계산 메서드의 save 이름 자체는 금지하지 않는다.
+- 조회·저장은 `@Service` DomainService가 도메인 Repository/Gateway 인터페이스로 수행한다. 기존 UseCase 트랜잭션 경계는 유지한다.
+
+```kotlin
+// infrastructure CustomImpl: QueryDSL 허용
+fun findActive() = queryFactory.selectFrom(company).where(company.active.isTrue).fetch()
+// VO: 전달된 값만 계산
+ data class PreparedAmount(val quantity: Long, val unitPrice: BigDecimal) {
+    fun total() = unitPrice.multiply(BigDecimal.valueOf(quantity))
+}
+@Service
+class CompanyDomainService(private val repository: CompanyRepository) {
+    fun register(company: Company) = repository.save(company)
+}
+```
+
+
 
 ## 레이어 책임
 
@@ -69,6 +92,8 @@ presentation → application → domain ← infrastructure
 - 도메인 패키지 간 참조 금지 (`domain.rental`에서 `domain.product` import 불가, `domain.common`만 허용)
 
 ### DI: 컴포넌트 스캔 (`@Configuration`/`@Bean` 배선 금지)
+
+- **도메인 서비스 Spring DI 허용**: DomainService는 `@Service`와 생성자 주입을 사용한다. 도메인 순수성을 이유로 Spring 등록을 금지하거나, 서비스 생성만 하는 `@Configuration`/`@Bean` 예외를 새로 만들지 않는다. 실제 설정·서드파티 빈 구성과 서비스 수동 배선을 구분한다.
 
 빈 배선은 **Spring 컴포넌트 스캔**으로 한다. DomainService·UseCase에 애노테이션을 직접 붙여 스캔·주입되게 하고, **배선 전용 `@Configuration`+`@Bean` 클래스(`~DomainServiceConfig.kt`·`~UseCaseConfig.kt` 등)는 만들지 않는다** (no-bean-config-wiring). 서비스마다 Config 파일을 만드는 보일러플레이트를 없애는 것이 목적이다.
 
@@ -208,7 +233,24 @@ class RentalDomainService(
 }
 ```
 
+## 파일 구성과 이름
+
+- 독립적인 책임을 갖는 클래스는 기본적으로 클래스별 파일로 분리하고 파일명을 클래스명과 맞춘다. 서비스·DTO·값 객체·저장소 구현·테스트 대역에도 적용한다. 한 파일에 여러 독립 클래스를 편의상 모으지 않는다.
+- 특정 클래스 내부에서만 의미를 갖는 작은 private 중첩 타입처럼 함께 둘 이유가 명확한 경우는 예외로 둘 수 있다. 예외의 결합 이유를 설계 또는 변경 근거에 남긴다. Entity의 클래스별 파일 분리 의무는 이 예외로 완화하지 않는다.
+- 최상위 함수만 있는 파일도 역할별로 분리하고 도메인 개념과 수행하는 일을 드러내는 이름을 쓴다. 예: `IdentityAliasNormalization.kt`, `SourcePublicationTestFixtures.kt`. `Utils.kt`·`Common.kt`·`Functions.kt`처럼 역할을 알 수 없는 이름에 무관한 함수를 모으지 않는다.
+- 함수 파일 분리는 도메인 캡슐화를 대신하지 않는다. 객체가 소유해야 하는 검증·상태 판단은 해당 객체의 메서드로 유지한다. 파일별 import·공백·분리한 helper를 포함한 전체 소유 production 줄 수를 다시 산정한다.
+- 진행 중인 티켓의 파일 소유 범위를 넘는 분리는 경로·참조·줄 수·의존성과 검증 범위를 갱신한 뒤 진행한다. 기존 회귀와 원본 리뷰 판정을 보존하며 파일 분리 때문에 정식 리뷰를 다시 수행하지 않는다.
+
+- **예외 발생 보조 함수의 소유권**: 특정 예외를 발생시키는 공용 조건 검사 함수는 무관한 최상위 helper로 두지 않고 해당 예외 클래스의 companion object 또는 정적 팩터리에 캡슐화한다. 예를 들어 `unavailableUnless(condition)`가 `SourceReferenceUnavailable`만 던진다면 `SourceReferenceUnavailable` 내부에서 제공한다. 업무 조건의 계산·상태 판단은 원래 도메인 객체가 소유하고 예외 클래스에는 Boolean 조건 확인과 예외 생성만 둔다. 기존 예외 타입·발생 시점·조건 의미를 보존한다.
+
 ## Entity 규칙 (Rich Domain Model)
+
+- **Entity는 클래스마다 별도 파일**: 한 Kotlin 파일에 여러 Entity 클래스를 선언하지 않는다 (`one-entity-per-file`). JPA Entity와 도메인 Entity 모두 클래스명과 같은 파일로 분리하며, 공통 mapped superclass도 독립 파일에 둔다. 분리된 각 파일의 import·선언·생성자·getter·공백은 티켓 전체 물리줄 산정에 포함한다.
+- **Entity 내부 상태 판단·선택 캡슐화**: 개정 번호 비교, 상태 전이 가능 여부, 용도별 권리 선택은 그 상태를 소유한 Entity 메서드에 둔다. 호출부의 `first.currentRevisionNo != 1L` 및 `usageState(policy, usage)`에서 여러 권리 getter를 읽어 분기하는 구현은 금지한다. 호출부는 `isInitialRevision()`·`rightFor(usage)`처럼 의도가 드러나는 행위를 호출한다. 원시 매핑·표시용 getter와 업무 판단을 구분하며, 외부 확장함수나 helper로 옮겨 캡슐화를 대신하지 않는다.
+- **복합 권리·인가 검증 캡슐화**: 정책의 owner/environment 일치, 전체·STORAGE·요청 용도 권리, 유일한 권리 항목과 확인 시각의 cutoff 가시성은 정책 Entity와 권리 Entity가 소유한다. Repository가 getter를 연결해 이 규칙을 재구현하지 않는다. `Authorization`도 `requireScope(requiredScope)`처럼 자기 권한 검증을 제공하며 호출부의 `require(AccessScope.READ in authorization.scopes)`를 대신한다. 별도 도메인 타입을 Entity에 주입하지 않고 자기 값 또는 스칼라 인자로 받고, UNKNOWN·중복·누락·미래 시각의 기존 거부 의미를 유지한다. SQL 조회 조건·단순 DTO 매핑은 업무 판단과 구분한다.
+- **발행 검증·재시도 판단 캡슐화**: 연구·정책 발행의 개정 순서/기대 버전/CAS 선행 판단, 같은 개정 재시도와 내용 일치 비교는 해당 상태를 소유한 도메인 객체·값 객체의 행위로 둔다. 후보 ID·출처 pin·시각 정밀도는 해당 후보/발행 객체가 검증하고 집합 중복·소유 범위·참조 집합 정합성은 발행 집계가 검증한다. DomainService의 외부 `matches(request, winner)`·getter 체인·분산 require로 재구현하지 않는다. 요청 객체는 소유 검증을 위임·조합할 수 있으나 서비스는 조회·조율·저장 흐름을 담당한다. 캡슐화 변경으로 ID 배정/쓰기 전 거부, 전체 내용 비교, 동일 재시도, CAS 충돌, 원자성·롤백의 기존 의미를 약화하지 않는다.
+
+
 
 - 비즈니스 로직(검증/상태 전이/계산)은 Entity 메서드에 캡슐화
 - Entity 내부에 `Repository / Gateway / DomainEventPublisher` 주입 금지 — Entity는 순수
@@ -606,3 +648,44 @@ find <module>/src -name "*TypeAliases.kt" -o -name "*Compat.kt" | wc -l      # �
 - [private-tdd](./private-tdd.md) — 기술 설계 문서 구조
 - [private-ticket](./private-ticket.md) — 티켓 작성 규약
 - [private-code-review-criteria](./private-code-review-criteria.md) — 리뷰 등급·verdict
+
+## 사용자 명시 규칙 — 작성 시작부터 필수
+
+사용자 명시 규칙은 설계·선례보다 우선하며 첫 구현·테스트 작성부터 적용한다. 리뷰 직전에만 맞추는 절차가 아니다.
+
+- Kotlin 본문에서 타입·애노테이션·호출의 FQCN을 금지한다. `package`·`import`와 명시적 `as` alias는 허용한다. 테스트도 동일하다.
+- 일반 production 읽기·CRUD는 Spring Data JPA/QueryDSL로 구현한다. JdbcTemplate은 성능·대상 건수·SQL·트랜잭션 근거가 기록된 bulk insert/update만 예외다. 일반 SELECT는 예외가 아니다.
+- Filter는 presentation 레이어의 별도 소스 파일에 둔다. Controller와 같은 파일에 선언하지 않는다.
+- 새 소스 주석·DB COMMENT·새 Git 커밋 메시지와 최종 squash 메시지는 한글로 작성한다. 기술 식별자·프로토콜·라이브러리 토큰은 유지한다. 기존 병합 migration 체크섬을 바꾸지 않고 후속 migration으로 COMMENT를 보정한다.
+- 실제 스키마 검증용 `src/test`의 raw JDBC는 production 일반 조회와 구분한다. 테스트라는 이름으로 production 조회 구현을 숨기지 않는다.
+
+### 자동 검사 범위와 수동 확인
+
+`hooks/lib/private-forbidden-patterns.py`는 입력 content/new_string/edits의 Kotlin 조각을 검사한다. 중첩 블록 주석·행 주석·일반/삼중 문자열·문자 리터럴을 마스킹한 뒤 import/package를 제외한다. 본문 org/com/jakarta/java/javax/kotlin/kotlinx 루트 참조를 검출한다. 식별자를 통째로 토큰화하고 앞선 점이 있는 속성 체인은 패키지 시작에서 제외하므로 `BootstrapApplication::class.java.classLoader`와 공백·줄바꿈을 포함한 같은 속성 접근을 허용한다. 루트 뒤 대문자 타입 또는 다음 점으로 이어지는 패키지 경로를 검사하며, `kotlin.setSrcDirs(...)` 같은 소문자 단일 멤버 DSL 호출은 허용한다. 소문자 타입·루트 직속 소문자 함수와 실제 DSL 수신 객체의 의미 구분은 수동 확인한다. 사용자 패키지, 문자열 보간 내부 코드는 수동 확인한다. 해당 루트와 같은 이름의 객체 참조는 오탐 가능하므로 import alias로 의도를 명확히 한다.
+
+class/object 이름이 Filter로 끝나면 presentation 경로를 요구하고 Controller 접미 선언과 동일 입력에 있으면 차단한다. 다른 이름의 Filter 구현·typealias·분할 Edit에서 기존 선언과의 결합은 전체 파일 수동 확인 대상이다.
+
+production 입력에 JdbcTemplate/NamedParameterJdbcTemplate 토큰과 query 계열/execute/update 호출이 함께 있으면 차단한다. batchUpdate는 자동 허용 경계일 뿐 bulk 정당성 승인이 아니다. 별칭·확장함수·위임·다른 파일의 주입·SQL 동적 구성은 해석하지 않는다. 호출 대상의 의미와 bulk SQL이 INSERT/UPDATE인지, 일반 조회 우회 여부는 작업자가 전체 파일·호출부·SQL과 근거를 직접 확인한다. 한글 주석/COMMENT/커밋의 의미도 수동 확인한다.
+
+검사 통과만으로 규칙 전체 자동 강제를 주장하지 않는다. 지원하지 않는 구조와 불완전 Edit는 작업자가 전체 파일을 읽어 네 규칙 체크 결과를 기록하고, 판별 불가하면 진행을 중단하여 조율자에게 구체 코드와 질문을 보낸다. native bridge는 apply_patch 조각을 전달하므로 같은 한계가 있고, fallback은 전체 파일 content를 검사기에 전달한 뒤 수동 확인을 수행한다. 명시 사용자 규칙은 private-allow로 면제하지 않는다.
+
+### 닫힌 도메인 상태 타입
+
+닫힌 도메인 상태는 Kotlin `enum class`로 명확히 표현한다. BE01의 `status: String` 같은 raw String 상태는 금지한다. DTO·도메인·JPA 사이에 명시적 매핑을 두며 wire 상태 문자열은 직렬화 결과일 뿐 Kotlin raw String 상태를 허용하는 근거가 아니다. MySQL ENUM 금지는 유지하고 DB에는 VARCHAR로 저장한다. 동적 외부 provider 코드·오류 메시지 등 모든 String을 상태로 추정하여 금지하지 않는다. 현재 검사기는 필드 의미·AST 타입을 해석하지 않으므로 이 규칙은 자동 검증하지 않으며 리뷰에서 실제 status 필드의 닫힌 값 집합과 매핑을 확인한다.
+
+## DB 비즈니스 규칙 책임 — 사용자 최신 지시
+
+DB CHECK 제약과 stored procedure로 비즈니스 규칙을 구현하지 않는다. 검증을 제거하는 것이 아니라 BE Domain/UseCase 또는 소유 이벤트 핸들러로 책임과 테스트를 이관한다. PK·NOT NULL·자연키 UNIQUE 인덱스와 영구 멱등·원자성은 유지한다. 기존 병합 SQL은 체크섬을 보존하고 후속 DROP CHECK 정리 migration을 추가한다. MySQL ENUM 금지·VARCHAR 저장과 Kotlin enum class 상태 매핑을 유지한다.
+
+누적 사용자 규칙의 정본은 [BE 컨벤션](./private-be-code-convention.md)의 "사용자 명시 규칙"이며 DB 작업도 최초 로딩 시 함께 읽는다. 본문 FQCN 금지/import 허용, 일반 CRUD JPA/QueryDSL·JDBC bulk 한정, presentation Filter 별도 파일, 한글 DB COMMENT·소스 주석·새 커밋을 처음부터 적용한다.
+
+SQL 검사기는 입력 조각의 CREATE/ALTER부터 세미콜론 이전 CHECK 괄호와 CREATE [OR REPLACE] PROCEDURE를 검출한다. 주석·리터럴은 제외하고 DROP CHECK는 허용한다. 동적 SQL·방언별 DEFINER/구분자·파일 간 조합은 자동 보장하지 않으므로 전체 migration을 읽어 수동 확인한다.
+
+
+## FE와 BE 업무 책임 경계 — 사용자 명시 규칙
+
+모든 비즈니스 로직은 백엔드가 처리한다. 도메인 규칙과 불변식은 Entity/VO/DomainService에 캡슐화하고, 업무 흐름·트랜잭션·교차 컨텍스트 조합은 application UseCase 또는 소유 이벤트 핸들러가 담당한다. FE 컴포넌트·훅·유틸·스토어에 계산·권한·권리·한도·신선도·상태 전이·실행 판단을 맡기거나 같은 규칙을 복제하지 않는다. DB CHECK·procedure로 업무 책임을 옮기는 것도 금지한다.
+
+BE는 클라이언트의 계산값·권한 플래그·상태 주장·버튼 비활성화·입력 검증을 신뢰하지 않고 원 입력과 권위 있는 저장 상태로 독립 검증한다. 필요한 계산 결과·확정 상태·허용 동작·거부 사유는 명시적 응답 계약으로 제공하고 FE는 표시한다. BE 계약이 빠져 있으면 FE 임시 업무 로직 대신 BE 소유 티켓에 계약과 테스트를 추가한다.
+
+FE의 전송 스키마 확인·직렬화·손실 없는 표현·표시 형식·화면 상태는 이관할 비즈니스 판단과 구분한다. 입력 원문·식별자·시각·서버 확정 결과를 손실 없이 전달하는 기술 방어를 제거하지 않는다. 서버 직접 요청과 변조·오래된 입력에도 업무 규칙이 유지되는 BE 테스트를 작성한다. FE의 상세 기준은 [FE 컨벤션](./private-fe-convention.md)의 해당 절을 따른다.

@@ -22,6 +22,7 @@ roles: [analyze.context, analyze.cross, test.red, implement.be, implement.fe, im
 
 - 위 라우팅 표의 `invoke` 를 **그대로** 실행한다. `claude/*` 는 `Agent(...)`, `codex/*` 는 Bash 로 `codex exec`(페르소나를 프롬프트 앞에 주입).
 - `codex exec` 는 별도 세션이라 컨텍스트를 물려받지 않는다 — **입력·산출 경로와 계약을 프롬프트에 전부 적고**, 최종 메시지는 `-o <run-dir>/<파일>` 로 받는다.
+- **codex 백그라운드 실행** — `run_in_background` 로 띄운 Bash 의 foreground 프로세스가 `codex exec` 자체여야 한다. 안에서 `&` 로 다시 띄우면 바깥 셸이 즉시 끝나 "completed" 알림이 시작 직후 오고 실제 완료 때는 알림이 없다. 끝에 `&` 를 붙이지 않고, 실행 직후 `pgrep -f "codex exec"` 로 생존을 확인한다. 병렬은 한 메시지에서 Bash 를 여러 번 호출해 만든다.
 - codex 는 서브에이전트를 스폰할 수 없다(L1) — 병렬은 메인 세션이 소유한다.
 - 이하 **A** = `implement.*` 런타임, **B** = A 와 다른 런타임. 어느 쪽이 claude/codex 인지는 바인딩이 정한다. 교차 불변식(RED≠GREEN, 리뷰≠GREEN, 분석 A≠B)은 `roles.json#verifies` 로 선언돼 `harness lint` 가 강제한다.
 - 라우팅 표에서 위 불변식이 깨져 있으면(같은 런타임) **진행하지 않고** 사용자에게 알린다. `claude-only`·`portable` 프로파일이면 교차 이점이 없다는 사실을 보고에 명시한다.

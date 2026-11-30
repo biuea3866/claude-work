@@ -25,6 +25,7 @@ prod compose 파일: !`ls -1 docker-compose.prod.yml docker-compose.prod.yaml 2>
 
 - 위 라우팅 표의 `invoke` 를 **그대로** 실행한다. `claude/*` 는 `Agent(...)`, `codex/*` 는 Bash 로 `codex exec`(페르소나를 stdin 으로 주입).
 - `codex exec` 는 별도 세션이라 컨텍스트를 물려받지 않는다 — **입력·산출 경로와 계약을 프롬프트에 전부 적고**, 산출물은 파일로 받는다.
+- **codex 백그라운드 실행** — `run_in_background` 로 띄운 Bash 의 foreground 프로세스가 `codex exec` 자체여야 한다. 안에서 `&` 로 다시 띄우면 바깥 셸이 즉시 끝나 "completed" 알림이 시작 직후 오고 실제 완료 때는 알림이 없다. 끝에 `&` 를 붙이지 않고, 실행 직후 `pgrep -f "codex exec"` 로 생존을 확인한다. 병렬은 한 메시지에서 Bash 를 여러 번 호출해 만든다.
 - codex 는 서브에이전트를 스폰할 수 없다(L1) — 병렬은 메인 세션이 소유한다.
 
 개인 프로젝트 전용 prod 릴리즈 진입점. 마커가 없으면 그 사실을 안내하고 중단한다 (마커: `.claude/private-project`).

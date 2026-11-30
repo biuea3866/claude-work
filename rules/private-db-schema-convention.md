@@ -97,8 +97,32 @@ UPDATE products SET seller_type = 'B2C' WHERE seller_type IS NULL;
 - 작성한 SQL이 로컬 MySQL 8.0(docker run 또는 테스트 컨테이너)에서 오류 없이 실행되는지 검증 — exit code로 확인
 - 기존 마이그레이션 전체 → 신규 순서로 적용해 순서 충돌 없는지 확인
 - 롤백 방법(역방향 DDL)을 파일 상단 주석으로 명시
+- 마이그레이션 업그레이드 테스트는 **직전 버전(predecessor)까지 적용 → 보존할 fixture 준비 → 대상 버전까지 `migrate(target)` 실행 개수 정확 검증 → 별도 `migrate()`로 후속 latest 적용 → fixture 보존·`validate()`·최종 `migrate()` 반환값 0(no-op) 검증** 순서로 작성한다.
+- 대상 버전의 업그레이드 개수 검증과 latest 적용을 분리한다. latest `migrate()` 반환 개수를 `1` 등으로 고정해 후속 정상 마이그레이션 추가를 막지 않는다. 최종 no-op의 `0` 검증은 유지한다.
+- 합성 실패를 `ignoreMigrationPatterns` 등 pending 무시, `outOfOrder` 변경, fixture·보존 단언·검증 삭제 또는 약화로 우회하지 않는다.
 
 ## 참고 문서
 
 - [private-tdd](./private-tdd.md) — 설계 문서 구조 (ERD·데이터 마이그레이션 5단계 계획은 design-db·Release Scenario에, DDL 전문은 마이그레이션에)
 - [COMPLETION-RULE](./COMPLETION-RULE.md) — 배치 백필 진행률·검증 결과 아티팩트 기준
+
+## 사용자 명시 언어 규칙
+
+새 DB COMMENT와 SQL 소스 주석은 한글로 작성한다. 기술 식별자는 유지하며 병합 migration은 수정하지 않고 후속 migration으로 보정한다.
+
+## DB 비즈니스 규칙 책임 — 사용자 최신 지시
+
+DB CHECK 제약과 stored procedure로 비즈니스 규칙을 구현하지 않는다. 검증을 제거하는 것이 아니라 BE Domain/UseCase 또는 소유 이벤트 핸들러로 책임과 테스트를 이관한다. PK·NOT NULL·자연키 UNIQUE 인덱스와 영구 멱등·원자성은 유지한다. 기존 병합 SQL은 체크섬을 보존하고 후속 DROP CHECK 정리 migration을 추가한다. MySQL ENUM 금지·VARCHAR 저장과 Kotlin enum class 상태 매핑을 유지한다.
+
+누적 사용자 규칙의 정본은 [BE 컨벤션](./private-be-code-convention.md)의 "사용자 명시 규칙"이며 DB 작업도 최초 로딩 시 함께 읽는다. 본문 FQCN 금지/import 허용, 일반 CRUD JPA/QueryDSL·JDBC bulk 한정, presentation Filter 별도 파일, 한글 DB COMMENT·소스 주석·새 커밋을 처음부터 적용한다.
+
+SQL 검사기는 입력 조각의 CREATE/ALTER부터 세미콜론 이전 CHECK 괄호와 CREATE [OR REPLACE] PROCEDURE를 검출한다. 주석·리터럴은 제외하고 DROP CHECK는 허용한다. 동적 SQL·방언별 DEFINER/구분자·파일 간 조합은 자동 보장하지 않으므로 전체 migration을 읽어 수동 확인한다.
+
+## API 영속 매핑 사전 완결 검증
+
+DB-12·DB-13에서 재귀 wire 필드의 영속 경로 결손이 반복된 근거를 반영한다.
+
+- MUST: 생산 DDL 작성 전에 관련 API의 모든 operation과 재귀 입출력 필드를 전수 열거하고 type·nullable·maxLength·cardinality·배열 순서·enum을 typed 컬럼 또는 검증 가능한 불변 파생 원본 및 읽기·쓰기 소유자에 필드별로 매핑해 기계 대조한다.
+- MUST: 원본 명령 이후 수정·삭제·작업 상태 변경과 재시작에도 최초 응답을 재생하도록 원본 영수증·입력 revision·순서 있는 자식 및 전체 오류 상세의 불변 보존 경로를 검증한다. 현재 mutable 값으로 원본 결과를 추측하지 않는다.
+- MUST: 누락·타입/범위 충돌·불변 원본 보존 의무 미확정이 하나라도 있으면 구현 전에 BE→DB 설계 정합을 보완하고 테스트를 제외한 정상 생산 줄수로 크기를 재산정한다.
+- MUST: unknown을 가짜 0·false·단위 상수로 채우거나 hash만으로 원본 복원을 대신하거나 계약 허용 범위를 암묵 축소·절단하거나 불투명 JSON/TEXT 응답·명령 payload blob으로 매핑을 대체하지 않는다. 단일 URL 등 원자 문자열 보존은 업무 payload 직렬화와 구분하여 길이 보존 근거를 명시한다.

@@ -157,11 +157,11 @@
       "inputs": ["implement"],
       "output_contract": "contracts/review-verdict.schema.json",
       "gate": null,
-      "retry": { "max": 3, "on": ["verdict_request_changes"], "to": "implement" },
-      "_retry_note": "REQUEST_CHANGES면 retry.to 의 노드(및 그 fanout 자식)를 다시 열고 이 게이트는 닫아 둔다",
+      "retry": { "max": 0, "on": [] },
+      "_retry_note": "티켓별 구현 리뷰 총 1회. 자동 재리뷰 금지. REQUEST_CHANGES는 최초 verdict를 보존하고 수동 수정·테스트 확인, 미해결 시 머지 보류. SKILL.md 구현 리뷰 횟수 제한 및 회고 참조.",
       "on_failure": "halt",
       "timeout_sec": 2400,
-      "prompt": "선행 구현의 변경 파일을 전수 읽고 p0~p5 등급으로 리뷰한다. 기준은 rules/private-code-review-criteria.md 다. diff 만 보고 판정하지 않는다. 모든 지적은 파일:라인 + 구체 패턴을 지목한다 — '위험해 보임' 류 추측 코멘트는 금지다. verdict 는 findings 등급과 일관돼야 한다(p0~p2 존재 → REQUEST_CHANGES)."
+      "prompt": "선행 구현의 변경 파일을 전수 읽고 p0~p5 등급으로 리뷰한다. 기준은 rules/private-code-review-criteria.md 다. diff 만 보고 판정하지 않는다. 모든 지적은 파일:라인 + 구체 패턴을 지목한다 — '위험해 보임' 류 추측 코멘트는 금지다. verdict 는 findings 등급과 일관돼야 한다(p0~p2 존재 → REQUEST_CHANGES). 티켓별 리뷰는 총 1회이며 PR 중복 리뷰·수정 후 재리뷰는 금지한다. 시작·종료 시각, 소요 시간, 최초 verdict와 지적별 근거를 파일로 기록하여 RETRO.md 구현 리뷰 회고에 전달한다. 미해결 결함은 회고 기록만으로 종결하지 않는다."
     }
   ]
 }

@@ -47,3 +47,7 @@ context: private
 - [private-ticket](./private-ticket.md) — Single Writer per File·wave 분해
 - [private-deploy-convention](./private-deploy-convention.md) — dev/prod 배포 진입 조건
 - 전역 `CLAUDE.md` §5 — worktree 격리 (동시 세션 안전)
+
+## 사용자 명시 언어 규칙
+
+새 Git 커밋 메시지와 최종 squash 메시지는 한글로 작성한다. 기술 식별자는 유지한다.

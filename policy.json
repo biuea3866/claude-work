@@ -152,9 +152,24 @@
       "script": "hooks/private-push-test.sh",
       "enforcement": "blocking",
       "fallback": "push 전 스킬 단계에서 직접 실행, exit 0 아니면 push 금지"
+    },
+    {
+      "id": "private-autonomous-continue",
+      "event": "Stop",
+      "matcher": "",
+      "script": "hooks/private-autonomous-continue.sh",
+      "enforcement": "blocking",
+      "fallback": "턴을 끝내기 전 마지막 문장이 '다음은/이어서 ~하겠습니다' 예고면 종료하지 말고 같은 턴에서 도구 호출로 착수한다 (훅 없는 런타임은 rules/private-pipeline-ops.md §14)"
     }
   ],
   "foreign_hooks": {
+    "managed_scripts": {
+      "herdr-agent-state.sh": {
+        "owner": "Herdr/Orca",
+        "optional": true,
+        "management": "external; preserve without editing or vendoring"
+      }
+    },
     "preserve": true,
     "_doc": "Orca 등 외부 도구가 런타임 설정에 직접 주입한 훅. 어댑터는 이것을 건드리지 않고 보존한다.",
     "observed_counts": {

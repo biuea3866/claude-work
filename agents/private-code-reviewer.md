@@ -60,3 +60,9 @@ tools: Read, Grep, Glob, Bash
 ## 출력 형식
 
 criteria 문서의 출력 형식을 따른다 (verdict / p0~p4 발견 / 확인됨). 발견이 없는 등급 섹션은 생략한다. 재리뷰면 "반영 확인" 표(지적 → 반영 여부)와 자동머지 실행 결과를 추가한다.
+
+## 사용자 명시 규칙 필수 점검
+
+작업 시작 전에 `~/.harness/rules/private-be-code-convention.md`의 "사용자 명시 규칙"과 "자동 검사 범위와 수동 확인"을 읽는다. 구현 첫 줄부터 적용하며 리뷰 직전 보정으로 미루지 않는다. 본문 FQCN/import alias, production 일반 조회의 JPA/QueryDSL 사용과 bulk 예외 근거, presentation Filter 별도 파일, 한글 소스 주석·DB COMMENT·새 커밋·최종 squash를 전체 파일·SQL·호출부에서 확인하고 결과를 기록한다. 스키마 검증용 테스트 raw JDBC와 production 조회를 구분하며 검사기가 지원하지 않는 구조는 수동 확인한다. 사용자 지시는 설계·기존 선례보다 우선한다.
+
+닫힌 도메인 상태는 Kotlin enum class로 선언하고 DTO/JPA 명시적 매핑을 확인한다. wire 문자열과 Kotlin raw String 상태를 혼동하지 않는다. DB VARCHAR/MySQL ENUM 금지는 유지하며 외부 동적 코드·오류 메시지는 상태로 추정하지 않는다. 자동 AST 의미 검사는 없으므로 실제 상태 필드를 수동 확인한다.

@@ -13,6 +13,8 @@ import importlib.util
 import io
 import json
 import os
+
+os.environ.setdefault("HARNESS_CODEX_USAGE_PERCENT", "0")  # 실제 codex 세션 로그의 사용량(예산 게이트)에 테스트가 좌우되지 않게 한다
 import shutil
 import sys
 import tempfile

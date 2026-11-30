@@ -28,6 +28,16 @@ roles: [prd.author, prd.review, design.be, design.fe, design.db, design.review, 
 - codex 는 서브에이전트를 스폰할 수 없다(L1). **wave 병렬·fanout 은 메인 세션이 소유**하고, codex 단계는 단발 호출로 소비한다.
 - **규칙 선반영 (재작업 라운드 방지)** — 모든 `implement.*`·`review.*` 프롬프트에 [private-pipeline-ops](../../rules/private-pipeline-ops.md) §2·§3 의 공통 항목을 **처음부터** 싣는다. 구현: [private-log-safety](../../rules/private-log-safety.md)(+logger 호출 grep 첨부)·[private-test-strength](../../rules/private-test-strength.md)·`!!`/약어/`@Transactional` 변조·소유 경로, 재구현이면 [private-reimplementation-parity](../../rules/private-reimplementation-parity.md), 안전 가드면 [private-guard-design](../../rules/private-guard-design.md)(위협 모델 한 줄 포함). 리뷰: 위협 모델·p-level 판정 기준·정본 문서를 첫 프롬프트에 명시하고 재리뷰는 변경분만 본다. 리뷰 중간에 새 판정 기준을 만들어 주지 않는다.
 
+## 구현 리뷰 횟수 제한 및 회고
+
+- 티켓별 구현 리뷰(`review.code` 또는 `review.infra`)는 **총 1회**만 실행한다. PR 단계의 중복 리뷰, 수정 후 재리뷰, 같은 범위를 후속 티켓으로 포장한 재리뷰는 금지한다. 이 규칙은 아래 반복 리뷰 지침보다 우선한다.
+- 첫 리뷰 지적은 구현자가 보완하고, 기존 지적별 수정 근거·테스트 raw 출력·exit code로 확인한다. 새 리뷰어 호출이나 추가 지적 발굴은 하지 않는다.
+- `REQUEST_CHANGES`를 임의로 `PASS`로 변경하지 않는다. 최초 verdict를 보존하고 수정 확인 결과를 별도로 기록한다. 미해결 결함 또는 실패한 필수 테스트가 있으면 머지·다음 wave를 보류하고 사용자에게 보고한다. 지적이 해결되고 기존 머지 게이트를 충족하면 재리뷰 없이 진행한다.
+- PRD·설계 검수, Step 5의 최종 AC 충족 평가, prod QA는 별도 목적의 평가로 유지한다. 최종 AC 평가를 티켓 코드 재리뷰로 확대하지 않는다.
+- 리뷰마다 티켓 ID, 시작·종료 시각, 소요 시간, 실행 횟수(최대 1), 최초 verdict, 지적별 등급·근거·수정·검증·미해결 사유를 파일로 남긴다. 시간 미측정은 미측정으로 표기한다.
+- Step 6 `RETRO.md`에 `## 구현 리뷰 회고`를 추가한다. 위 기록과 지연 원인, 예방 지침 및 반영 파일을 포함한다. 미해결 결함을 회고 기록만으로 종결하지 않는다.
+- 이번 정책 변경 근거: 사용자가 구현 리뷰 장기화를 보고함. 실제 소요 시간과 반복 횟수는 미측정이며 병목 원인은 아직 확정하지 않음. 예방 지침은 티켓별 리뷰 1회 및 PR 중복 리뷰 제거.
+
 ## 실행 상태 관리 (runs/)
 
 상태는 **메인 세션이 기억하지 않는다** — `~/.harness/bin/harness run` 이 소유한다. 어느 노드가 열렸는지·계약을 통과했는지는 `runs/<run-id>/state.json` 이 정본이다.
@@ -46,7 +56,7 @@ roles: [prd.author, prd.review, design.be, design.fe, design.db, design.review, 
 | 런타임 예산 게이트 | `~/.harness/bin/harness run budget --approve` / `--reject` |
 
 - **계약 위반이면 `run done` 이 거부된다.** 지적을 담당 role 에게 넘겨 보완한 뒤 다시 보고한다 — 조용히 통과시키지 않는다.
-- 리뷰가 `REQUEST_CHANGES` 면 `retry.to` 대상이 자동 재개방된다. 한 티켓만 재작업하면 `--rework "implement[BE-01]"` 로 좁힌다.
+- 구현 리뷰의 자동 재시도는 0회다. `REQUEST_CHANGES` 시 최초 verdict와 지적을 보존하고 위 1회 제한 절차로 수정·검증한다. PRD·설계 검수의 재시도는 유지한다.
 - **병렬은 기계가 강제한다.** `run dispatch` 가 같은 wave 를 동시에 띄운다. `run next` 로 손수 부를 때만 "한 메시지에서 동시 스폰" 규율이 필요하다 — 그때도 직렬로 흐르면 `/private-wave-audit` 이 사후에 잡는다.
 - 티켓 fanout·wave 순서는 `plan` 산출물의 `depends_on` 에서 엔진이 만든다 — 순서를 손으로 관리하지 않는다.
 - **`host` 런타임 노드는 디스패처가 실행하지 않는다** (부를 subprocess 가 없다). `run dispatch` 가 "수동 실행 필요"로 보고하면 현재 세션에서 직접 수행하고 `run done` 으로 보고한다.
@@ -82,7 +92,8 @@ roles: [prd.author, prd.review, design.be, design.fe, design.db, design.review, 
 1. **role `plan.coordinate`** — 설계·티켓 전체 경로 전달. tpm이 통합 DAG 작성 후:
    - `run wave --repo <대상 레포> --plan-only` 로 티켓 wave 분포·소유 충돌을 먼저 확인한다. 모든 wave 너비가 1~2면 직선형 DAG — 분해 실패이므로 재분해를 senior 에게 돌린다.
    - `run wave --repo <대상 레포>` 로 티켓별 워크트리를 확보하고 wave 단위 병렬 실행한다. 인프라 티켓(`implement.mysql`/`mongodb`/`kafka`/`redis`)이 선행 wave에 오도록 `depends_on` 이 잡혀 있어야 한다.
-   - wave 마다 role `review.code`(코드) / `review.infra`(인프라) 게이트를 통과시킨다. `REQUEST_CHANGES` 면 엔진이 `retry.to` 를 재개방한다.
+   - wave 마다 role `review.code`(코드) / `review.infra`(인프라) 게이트를 통과시킨다. `REQUEST_CHANGES` 면 자동 재리뷰 없이 위 1회 제한 절차로 수정·검증한다.
+   - 티켓 실패·worker 중단·질문·외부 의존 대기 또는 wave 종료 시 [private-pipeline-ops §12](../../rules/private-pipeline-ops.md#12-티켓-보류-중-독립-작업의-지속)를 적용해 상태 기록·DAG 재평가·후속 착수·worker 정리를 수행한다. 위 구현 리뷰 절의 다음 wave 보류 범위도 §12를 따른다.
 2. 메인 세션은 tpm의 진행 보고(도메인 × wave × 티켓 표)를 사용자에게 중계한다. 게이트를 막는 실패는 즉시 보고.
 3. **반복 지적 자동 감지 (사용자 요청 불필요)** — 리뷰가 `REQUEST_CHANGES` 를 낼 때마다 `~/.harness/bin/harness-feedback scan <run-id> --write` 로 `runs/<run-id>/FINDINGS-LEDGER.md` 를 갱신한다. 같은 부류가 **2회**(서로 다른 티켓 2곳 또는 같은 티켓 2라운드) 나오면 ① 이후 모든 구현·리뷰 프롬프트에 해당 규칙을 선반영하고 ② `rules/` 에 그 부류 규칙이 없으면(`RULE_MISSING`) 즉시 추가한다([private-pipeline-ops](../../rules/private-pipeline-ops.md) §4·§10). 안전 가드류는 [private-guard-design](../../rules/private-guard-design.md) 에스컬레이션을 따른다 — 같은 부류 **2라운드 연속**이면 패턴 추가를 멈추고 구조 방식으로 전환, **3라운드 이상**이면 구현을 멈추고 사용자에게 방향을 확인한다.
 4. 머지 직전 [private-pipeline-ops](../../rules/private-pipeline-ops.md) §6·§7 — 빌드 도중 rebase 금지, 최신 `origin/main` 기준 `clean build` 1회와 증거(로그·XML 집계·갱신 시각·`!!` grep·소유 경로) 직접 확인, 에이전트 보고만으로 머지하지 않는다.
@@ -94,7 +105,7 @@ roles: [prd.author, prd.review, design.be, design.fe, design.db, design.review, 
 각 티켓 브랜치마다 (senior가 wave 지휘 중 순차 처리):
 1. 변경 모듈 테스트를 실제 실행해 exit 0 확인 후 push — `git push ... # tests-passed`.
 2. `gh pr create --base main` 로 PR 생성 (제목: `[티켓ID] - <type> : 제목`, 본문: PRD·TDD 링크 + 변경 요약).
-3. **role `review.code`** — PR 재리뷰. p0~p3 전부 반영 확인 시 리뷰어가 `gh pr merge --squash --auto # p3-reflected` 실행. 미반영이 있으면 담당 implementer 수정 → 재리뷰 반복. 머지 후 티켓 브랜치 삭제.
+3. 티켓의 1회 리뷰 결과를 PR에 재사용한다. p0~p3 전부 반영 여부를 지적별 수정 근거·테스트 출력으로 확인하고 기존 머지 게이트 통과 후 `gh pr merge --squash --auto # p3-reflected` 실행. 미해결이면 보류·보고하며 재리뷰하지 않는다. 머지 후 티켓 브랜치 삭제.
 4. **`main` 머지 = dev 배포** — 여기까지가 이 파이프라인의 범위다. 여러 티켓을 원자적으로만 릴리즈해야 하는 피치 못할 경우에만 피처 브랜치를 쓰되 base는 `main`, 근거를 PR에 남긴다.
 
 ## Step 5 — 요구사항 충족 확인 (자동)
@@ -189,3 +200,6 @@ prod 배포는 자동 진행하지 않는다 — 사용자가 요청하면 **rol
 - 규칙 환류: {Step 6 축 C 에서 추가·보강한 rules·SKILL.md, 근거 부류·건수 / 없음}
 - 미해결: {있으면}
 ```
+
+### 구현·리뷰 직전 로드 계약
+실제 전송 prompt와 runner 생성 receipt를 같은 preflight로 검증한다. 규칙 ID·원본·hash·필수 절 불일치는 dispatch 전에 차단한다. LOAD_MISS는 실제 prompt 누락 근거로 확정하고 반복 지적만 있으면 의심으로 남긴다. L1 수동 전환에도 적용하며 TOTAL1/MAX1과 보류 상태를 보존한다.
