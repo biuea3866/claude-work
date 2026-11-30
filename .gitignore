@@ -12,3 +12,7 @@ __pycache__/
 
 # 로컬 전용 시크릿 (policy.json 이 ${secrets.KEY} 로 참조)
 /secrets.local.json
+
+# 외부에서 동기화된 스킬 (세션 UUID 디렉토리) — authored 콘텐츠 아님
+/skills/synced/
+/.harness_tmp_dummy

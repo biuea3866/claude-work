@@ -196,6 +196,7 @@
       "enabledPlugins": {
         "claude-framework@claude-framework-local": true,
         "code-simplifier@claude-plugins-official": true,
+        "fluent-korean@fluent-korean": true,
         "gitkraken-hooks@gitkraken": true,
         "ralph-loop@claude-plugins-official": true
       },
@@ -210,6 +211,12 @@
           "source": {
             "source": "directory",
             "path": "/Users/biuea/.claude/plugins/marketplaces/gitkraken"
+          }
+        },
+        "fluent-korean": {
+          "source": {
+            "source": "github",
+            "repo": "snflkd/fluent-korean"
           }
         }
       },
