@@ -13,9 +13,9 @@
 
 마커는 **레포에 커밋**해 둔다 — 에이전트가 만드는 격리 worktree 체크아웃에도 있어야 훅이 동작한다.
 
-## 등록된 훅 (14개)
+## 등록된 훅 (16개)
 
-### 전역 가드 (8개)
+### 전역 가드 (10개)
 
 | 파일 | 시점 | matcher | 동작 | 차단? |
 |---|---|---|---|---|
@@ -27,6 +27,8 @@
 | `private-require-worktree-isolation.sh` | PreToolUse | `Task` | 백그라운드 에이전트 스폰 시 `isolation: "worktree"` 강제 (전역 지침 §5) | ✅ |
 | `private-confirm-mcp-write.sh` | PreToolUse | `^mcp__` | 외부 상태를 바꾸는 MCP 호출(메시지 발송·이슈/문서 생성·대시보드 변경) 직전 승인 프롬프트. read/search 는 통과 | 🔔 (ask) |
 | `private-wave-spawn-log.sh` | PreToolUse | `Task` | 서브에이전트 스폰 시각을 ledger 에 적재 — `/private-wave-audit` 의 입력 | — |
+| `private-friction-bind.sh` | PostToolUse | `Bash` | `harness run new` 출력·`harness-feedback bind <run-id>` 를 보고 세션↔run 바인딩 (`runs/.sessions/`, TTL 7일) | — |
+| `private-friction-log.sh` | UserPromptSubmit | — | 바인딩된 세션의 사용자 프롬프트를 `runs/<run-id>/FRICTION.jsonl` 에 적재 — `/private-feature` 작업 정리 축 B 의 입력 | — |
 
 ### 개인 프로젝트 전용 (마커 필요, 6개)
 

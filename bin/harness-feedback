@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""harness-feedback — 리뷰 지적의 반복 부류를 집계해 rules/ 환류 대상을 찾는다 (표준 라이브러리만 사용).
+
+사용:
+  harness-feedback scan [<run-id>] [--min N] [--write] [--json]
+    run-id 생략 시 가장 최근 runs/<id>.  review*/result.json 의 findings(p0~p2) 를 부류별로 집계한다.
+    반복(repeated) = 서로 다른 티켓 2곳 이상 또는 같은 티켓 2라운드 이상.  --min 으로 임계 변경(기본 2).
+    --write 는 runs/<id>/FINDINGS-LEDGER.md 에 집계를 기록한다.
+
+종료 코드: 0 = 환류 대상 없음, 3 = 규칙 없는 반복 부류 있음(RULE_MISSING), 4 = 규칙은 있는데 반복(LOAD_MISS 의심).
+rules/private-pipeline-ops.md §4·§10 이 이 명령을 자동 환류 단계에서 호출한다.
+
+사람 개입(friction) — 리뷰 지적은 에이전트끼리의 신호다. 사람이 끼어든 지점(정정·질문·게이트 반려)은 따로 모은다.
+  harness-feedback bind <run-id>          이 세션을 기존 run 에 바인딩 (실제 바인딩은 PostToolUse 훅이 명령을 보고 수행)
+  harness-feedback unbind <run-id>        run 종료 — 바인딩 제거 (FRICTION.jsonl 은 보존)
+  harness-feedback friction <run-id> [--write]   프롬프트 + 게이트 반려 사유를 F번호 목록으로 (--write → FRICTION.md)
+  harness-feedback retro-check <run-id>   RETRO.md 에 축 A 섹션과 모든 F번호 처분이 있는지 검사 (0 = 통과, 1 = 미완료)
+  harness-feedback hook-bind | hook-prompt  훅 전용 (stdin = 훅 JSON, 항상 exit 0)
+
+세션 id 는 훅만 볼 수 있다 — Claude 의 Bash 는 받지 못한다. 그래서 바인딩은 `harness run new` 출력이나
+`harness-feedback bind <run-id>` 명령을 PostToolUse 훅이 보고 만든다. 바인딩이 없으면 추측하지 않는다.
+"""
+import json
+import os
+import re
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+
+HARNESS = Path(__file__).resolve().parent.parent
+RUNS = Path(os.environ.get("HARNESS_RUNS_DIR") or HARNESS / "runs")
+RULES = HARNESS / "rules"
+SESSIONS = RUNS / ".sessions"
+SESSION_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]*$")
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+DISPOSITIONS = ("memory", "하네스 수정", "문서 수정", "기각")
+TTL_DEFAULT_DAYS = 7
+
+# 부류 키 → (정규식(problem+direction+file), 대응 규칙 id 또는 None)
+CLASSES = {
+    "log-leak": (r"예외 메시지|getMessage|localizedMessage|toString\(|excerpt|응답 본문|본문 조각|stderr|로그.{0,20}(메시지|본문|유출|노출)|reason.{0,20}(로그|기록)", "private-log-safety"),
+    "guard-bypass": (r"Connector/J|ConnectionUrl|Hikari|dbname|다중 호스트|디코딩|허용목록|차분 테스트|LegacyDatabaseGuard|ScenarioTargetGuard|상주 (DB|저장소|서비스)", "private-guard-design"),
+    "seam-default": (r"기본값.{0,20}(불일치|다르)|데드|미소비|체인.{0,10}우회|@Value.{0,20}직접|FeatureFlag|소비하지 않", "private-pipeline-ops"),
+    "bang-bang": (r"`!!`|!! |no-double-bang|!!를|!!는", "private-be-code-convention"),
+    "abbreviation": (r"축약|\bvars\b|변수명", "private-be-code-convention"),
+    "encapsulation": (r"캡슐화|tell-don|Entity 밖|takeIf|상태를 .{0,10}밖", "private-be-code-convention"),
+    "tx-boundary": (r"@Transactional|readOnly|REQUIRES_NEW|트랜잭션 (경계|전파|롤백|속성)", "private-be-code-convention"),
+    "test-weak": (r"삼킨|runCatching|검출하지|검증하지 못|단언이 없|테스트 누락|테스트가 없|약한 검증|변조.{0,15}(미검출|없)|무의미|통과한다.{0,20}(검출|증명)", "private-test-strength"),
+    "layer-violation": (r"레이어|ArchitectureGuard|presentation.{0,5}domain|domain.{0,10}(Spring|JPA)", "private-be-code-convention"),
+    "sample-parity": (r"샘플.{0,25}(다르|불일치|와 달|반환|처리)|D2|PRD.{0,20}(실행 설정|동작)", "private-reimplementation-parity"),
+    "ownership": (r"소유 (경로|밖)|교차 수정|공용 (helper|헬퍼)|testFixtures", "private-ticket"),
+}
+
+
+def latest_run():
+    runs = sorted([p for p in RUNS.iterdir() if p.is_dir() and (p / "state.json").exists() or p.is_dir()], key=lambda p: p.stat().st_mtime)
+    if not runs:
+        sys.exit("runs/ 가 비어 있다")
+    return runs[-1]
+
+
+def load_json_loose(text):
+    text = text.strip()
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+    for m in sorted(re.finditer(r"\{", text), key=lambda m: m.start()):
+        depth = 0
+        for i in range(m.start(), len(text)):
+            c = text[i]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        return json.loads(text[m.start(): i + 1])
+                    except Exception:
+                        break
+    return None
+
+
+def ticket_round(name):
+    m = re.match(r"review-(?P<t>.+?)(?:-r(?P<r>\d+))?$", name)
+    if m:
+        return m.group("t"), int(m.group("r") or 1)
+    return name, 1
+
+
+def classify(text):
+    hits = []
+    for key, (pattern, _rule) in CLASSES.items():
+        if re.search(pattern, text):
+            hits.append(key)
+    return hits or ["other"]
+
+
+def rule_exists(rule_id):
+    return rule_id is not None and (RULES / f"{rule_id}.md").exists()
+
+
+def scan(run_dir, minimum):
+    findings = []
+    for d in sorted(run_dir.glob("review*")):
+        res = d / "result.json"
+        if not res.exists():
+            continue
+        data = load_json_loose(res.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(data, dict):
+            continue
+        ticket, rnd = ticket_round(d.name)
+        for f in data.get("findings", []) or []:
+            level = str(f.get("level", "")).lower()
+            if level not in ("p0", "p1", "p2"):
+                continue
+            text = " ".join(str(f.get(k, "")) for k in ("problem", "direction", "file"))
+            for cls in classify(text):
+                findings.append({"class": cls, "ticket": ticket, "round": rnd, "level": level,
+                                 "file": f.get("file", ""), "line": f.get("line", 0),
+                                 "problem": str(f.get("problem", ""))[:160]})
+    by_class = defaultdict(list)
+    for f in findings:
+        by_class[f["class"]].append(f)
+    rows = []
+    for cls, items in by_class.items():
+        tickets = sorted({i["ticket"] for i in items})
+        ticket_rounds = defaultdict(set)
+        for i in items:
+            ticket_rounds[i["ticket"]].add(i["round"])
+        multi_round = [t for t, r in ticket_rounds.items() if len(r) >= 2]
+        repeated = len(tickets) >= minimum or len(multi_round) >= 1 and minimum <= 2
+        rule_id = CLASSES.get(cls, (None, None))[1]
+        status = "ok"
+        if repeated and cls == "other":
+            status = "info"  # 미분류 — 사람이 훑어 새 부류 후보를 판단한다(집계 대상 아님)
+        elif repeated:
+            status = "LOAD_MISS" if rule_exists(rule_id) else "RULE_MISSING"
+        rows.append({"class": cls, "count": len(items), "tickets": tickets, "multi_round_tickets": multi_round,
+                     "repeated": repeated, "rule": rule_id, "rule_exists": rule_exists(rule_id), "status": status,
+                     "examples": [f"{i['ticket']}:{i['file']}:{i['line']} ({i['level']}) {i['problem']}" for i in items[:3]]})
+    rows.sort(key=lambda r: (r["status"] in ("ok", "info"), -r["count"]))
+    return rows, len(findings)
+
+
+def render(run_dir, rows, total):
+    out = [f"# FINDINGS-LEDGER — {run_dir.name}", "", f"p0~p2 지적 {total}건 (부류 중복 집계). 반복 = 티켓 2곳 이상 또는 같은 티켓 2라운드 이상.", "",
+           "| 부류 | 건수 | 티켓 수 | 반복 | 대응 규칙 | 상태 |", "|---|---|---|---|---|---|"]
+    for r in rows:
+        out.append(f"| {r['class']} | {r['count']} | {len(r['tickets'])} | {'예' if r['repeated'] else '-'} | {r['rule'] or '-'}{'' if r['rule_exists'] or not r['rule'] else ' (파일 없음)'} | {r['status']} |")
+    out += ["", "## 반복 부류 상세"]
+    for r in rows:
+        if r["repeated"] and r["class"] != "other":
+            out.append(f"### {r['class']} — {r['status']}")
+            out.append(f"- 티켓: {', '.join(r['tickets'])}" + (f" / 다라운드: {', '.join(r['multi_round_tickets'])}" if r["multi_round_tickets"] else ""))
+            out += [f"- 예: {e}" for e in r["examples"]]
+            if r["status"] == "RULE_MISSING":
+                out.append("- 조치: rules/ 에 해당 부류 규칙 추가 (private-pipeline-ops §10)")
+            else:
+                out.append("- 조치: 규칙은 있는데 반복됨 → 로드 누락. 해당 규칙이 구현·리뷰 프롬프트 어느 단계에 빠졌는지 점검해 스킬·지침 보정")
+            out.append("")
+    return "\n".join(out) + "\n"
+
+
+# ── 사람 개입(friction) 수집 ─────────────────────────────────────────────────
+
+def ttl_seconds():
+    raw = os.environ.get("HARNESS_FRICTION_TTL_DAYS", "")
+    days = int(raw) if raw.isdigit() else TTL_DEFAULT_DAYS
+    return days * 86400
+
+
+def valid_run(run_id):
+    return bool(run_id) and bool(RUN_ID_RE.match(run_id)) and (RUNS / run_id / "state.json").exists()
+
+
+def prune_sessions():
+    if not SESSIONS.is_dir():
+        return
+    limit = time.time() - ttl_seconds()
+    for path in SESSIONS.iterdir():
+        if path.is_file() and path.stat().st_mtime < limit:
+            path.unlink(missing_ok=True)
+
+
+def sessions_for(run_id):
+    if not SESSIONS.is_dir():
+        return []
+    return [p for p in SESSIONS.iterdir() if p.is_file() and p.read_text().strip() == run_id]
+
+
+def bound_run(session):
+    path = SESSIONS / session
+    return path.read_text().strip() if path.is_file() else None
+
+
+def bind(session, run_id):
+    SESSIONS.mkdir(parents=True, exist_ok=True)
+    for other in sessions_for(run_id):
+        if other.name != session:
+            other.unlink(missing_ok=True)  # 한 run 은 한 세션 — 버려진 세션의 무관한 입력이 섞이지 않게
+    (SESSIONS / session).write_text(run_id + "\n")
+
+
+def read_hook_input():
+    try:
+        data = json.loads(sys.stdin.read() or "{}")
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def response_text(response):
+    if isinstance(response, dict):
+        return "\n".join(str(response.get(k, "")) for k in ("stdout", "stderr", "output"))
+    return str(response or "")
+
+
+def hook_bind():
+    data = read_hook_input()
+    if not data:
+        return 0
+    session = str(data.get("session_id", ""))
+    if not SESSION_RE.match(session):
+        return 0
+    command = str((data.get("tool_input") or {}).get("command", ""))
+    run_id = None
+    if re.search(r"\bharness\s+run\s+new\b", command):
+        m = re.search(r"run 생성: runs/([A-Za-z0-9._-]+)", response_text(data.get("tool_response")))
+        run_id = m.group(1) if m else None
+    else:
+        m = re.search(r"\bharness-feedback\s+bind\s+(\S+)", command)
+        run_id = m.group(1) if m else None
+    if run_id and valid_run(run_id):
+        prune_sessions()
+        bind(session, run_id)
+    elif re.search(r"\bharness\s+run\s", command) and bound_run(session):
+        os.utime(SESSIONS / session)  # TTL 은 "프롬프트를 쳤나"가 아니라 "파이프라인이 진행됐나"로 잰다
+    return 0
+
+
+def hook_prompt():
+    data = read_hook_input()
+    if not data:
+        return 0
+    session = str(data.get("session_id", ""))
+    prompt = str(data.get("prompt", "")).strip()
+    if not SESSION_RE.match(session) or not prompt:
+        return 0
+    prune_sessions()
+    run_id = bound_run(session)
+    if not run_id or not valid_run(run_id):
+        return 0
+    record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "session": session, "source": "prompt", "prompt": prompt}
+    with open(RUNS / run_id / "FRICTION.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return 0
+
+
+def friction_items(run_dir):
+    items = []
+    log = run_dir / "FRICTION.jsonl"
+    if log.exists():
+        for line in log.read_text(encoding="utf-8").splitlines():
+            rec = load_json_loose(line) if line.strip() else None
+            if isinstance(rec, dict) and rec.get("prompt"):
+                items.append({"ts": str(rec.get("ts", "")), "source": "prompt", "text": str(rec["prompt"])})
+    journal = run_dir / "journal.jsonl"
+    if journal.exists():
+        for line in journal.read_text(encoding="utf-8").splitlines():
+            rec = load_json_loose(line) if line.strip() else None
+            if isinstance(rec, dict) and rec.get("event") == "gate-rejected":
+                items.append({"ts": str(rec.get("ts", "")), "source": f"gate-reject {rec.get('node', '')}".strip(),
+                              "text": str(rec.get("reason", ""))})
+    items.sort(key=lambda i: i["ts"])
+    for n, item in enumerate(items, 1):
+        item["id"] = f"F{n}"
+    return items
+
+
+def cell(text, limit=300):
+    flat = " ".join(str(text).split()).replace("|", "\\|")
+    return flat if len(flat) <= limit else flat[:limit] + "…"
+
+
+def recent_retros(run_dir, count=3):
+    others = sorted(p for p in RUNS.glob("*/RETRO.md") if p.parent != run_dir)
+    return others[-count:]
+
+
+def render_friction(run_dir, items):
+    out = [f"# FRICTION — {run_dir.name}", "",
+           f"사람 개입 {len(items)}건 (사용자 프롬프트 + 게이트 반려). RETRO.md 축 B 에서 F번호마다 처분 1개 "
+           f"({' / '.join(DISPOSITIONS)}) 를 남긴다.", "",
+           "| F | 시각 | 출처 | 내용 |", "|---|---|---|---|"]
+    out += [f"| {i['id']} | {i['ts']} | {i['source']} | {cell(i['text'])} |" for i in items]
+    retros = recent_retros(run_dir)
+    out += ["", "## 최근 회고 (미반영 제안 재게시 대상)"]
+    out += [f"- {p}" for p in retros] or ["- 없음"]
+    return "\n".join(out) + "\n"
+
+
+def friction(run_id, write):
+    run_dir = RUNS / run_id
+    if not run_dir.exists():
+        print(f"run 없음: {run_dir}", file=sys.stderr)
+        return 2
+    text = render_friction(run_dir, friction_items(run_dir))
+    print(text)
+    if write:
+        (run_dir / "FRICTION.md").write_text(text, encoding="utf-8")
+    return 0
+
+
+def retro_check(run_id):
+    run_dir = RUNS / run_id
+    retro = run_dir / "RETRO.md"
+    if not retro.exists():
+        print(f"RETRO.md 없음: {retro} — 작업 정리 단계 미완료")
+        return 1
+    lines = retro.read_text(encoding="utf-8").splitlines()
+    problems = []
+    if not any(re.match(r"^#+\s.*축 A", line) for line in lines):
+        problems.append("축 A(문서 드리프트) 섹션 없음")
+    for item in friction_items(run_dir):
+        row = next((line for line in lines if re.match(rf"^\|\s*{item['id']}\s*\|", line)), None)
+        if row is None:
+            problems.append(f"{item['id']} 처분 없음 — {cell(item['text'], 60)}")
+            continue
+        cells = [c.strip() for c in row.strip().strip("|").split("|")]
+        if not any(c in DISPOSITIONS for c in cells):
+            problems.append(f"{item['id']} 처분 값이 {'/'.join(DISPOSITIONS)} 가 아님")
+    if problems:
+        print("retro-check 실패:")
+        print("\n".join(f"- {p}" for p in problems))
+        return 1
+    print(f"retro-check 통과: {retro}")
+    return 0
+
+
+def unbind(run_id):
+    for path in sessions_for(run_id):
+        path.unlink(missing_ok=True)
+    return 0
+
+
+def main(argv):
+    command = argv[1] if len(argv) > 1 else ""
+    rest = argv[2:]
+    if command == "hook-bind":
+        return hook_bind()
+    if command == "hook-prompt":
+        return hook_prompt()
+    if command == "bind" and rest:
+        print(f"바인딩 요청: {rest[0]} (PostToolUse 훅이 이 세션에 연결한다)")
+        return 0 if valid_run(rest[0]) else 2
+    if command == "unbind" and rest:
+        return unbind(rest[0])
+    if command == "friction" and rest:
+        return friction(rest[0], "--write" in rest[1:])
+    if command == "retro-check" and rest:
+        return retro_check(rest[0])
+    if command != "scan":
+        print(__doc__)
+        return 2
+    args = argv[2:]
+    minimum, write, as_json, run_id = 2, False, False, None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--min":
+            minimum = int(args[i + 1]); i += 1
+        elif a == "--write":
+            write = True
+        elif a == "--json":
+            as_json = True
+        else:
+            run_id = a
+        i += 1
+    run_dir = (RUNS / run_id) if run_id else latest_run()
+    if not run_dir.exists():
+        print(f"run 없음: {run_dir}", file=sys.stderr)
+        return 2
+    rows, total = scan(run_dir, minimum)
+    if as_json:
+        print(json.dumps({"run": run_dir.name, "total": total, "classes": rows}, ensure_ascii=False, indent=1))
+    else:
+        print(render(run_dir, rows, total))
+    if write:
+        (run_dir / "FINDINGS-LEDGER.md").write_text(render(run_dir, rows, total), encoding="utf-8")
+    if any(r["status"] == "RULE_MISSING" for r in rows):
+        return 3
+    if any(r["status"] == "LOAD_MISS" for r in rows):
+        return 4
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

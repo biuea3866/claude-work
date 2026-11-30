@@ -30,6 +30,11 @@ verdict: p0~p2 존재 → **REQUEST_CHANGES** / p3~p4만 → **COMMENT** / 없�
 - [private-be-code-convention](./private-be-code-convention.md) — BE 금지 패턴 표(no-jpa-query, no-clock-injection 등 전수)·레이어 책임·UseCase·Entity·네이밍·시간 규칙·외부 API 구조·테스트
 - [private-be-architecture-rule](./private-be-architecture-rule.md) — 이벤트 기반 아키텍처 (Layer 1 ApplicationEvent / Layer 2 Kafka) 판단·안티패턴
 - [private-fe-convention](./private-fe-convention.md) — FE 금지 패턴 표(no-any, no-hardcoded-color 등 전수)·표준 스택·테마 토큰·계층 규칙
+- [private-log-safety](./private-log-safety.md) — 실패 로그에 예외 메시지·외부 응답 기록 금지 (위반 = p1)
+- [private-guard-design](./private-guard-design.md) — 접속 차단·검증 가드의 허용목록·원문 판정·전수 차분 기준 (위반 = p1)
+- [private-test-strength](./private-test-strength.md) — 실패 경로 도달·검증 삼킴 금지·변조 검출 (위반 = p2)
+- [private-reimplementation-parity](./private-reimplementation-parity.md) — 재구현 시 샘플 동작 일치·방어 코드 임의 추가 금지 (위반 = p1)
+- [private-pipeline-ops](./private-pipeline-ops.md) — 이음새 점검 항목(§8)·교차 수정(§5)·증거 확인(§7)
 - 대상 레포 `CLAUDE.md` — 레포별 오버라이드
 - 해당 기능의 설계 문서(`*-tdd.md`, `*-design-fe-*.md`) — 있으면 구현과 대조
 
@@ -66,6 +71,9 @@ verdict: p0~p2 존재 → **REQUEST_CHANGES** / p3~p4만 → **COMMENT** / 없�
 ### 공통
 
 - **설계 문서와 구현 불일치** — API 계약 필드, 클래스 역할, 상태 전이가 TDD·design 문서와 다르면 p1 이상
+- **로그 유출** — 실패 로그의 reason·errorType 에 예외 메시지·`toString`·stderr·HTTP 응답 본문·`excerpt`·외부 가변 값을 기록하거나 `Throwable`을 로거에 전달 ([private-log-safety](./private-log-safety.md)). logger 호출 전수 grep 근거 필수
+- **가드 우회** — 검사 대상 ≠ 드라이버·실제 사용 대상, 디코딩 후 구조 판정, 값 패턴 기반 거부 목록, 다중 호스트·타입 호스트 등 미제한 문법, 실제 파서와의 차분 테스트 부재 ([private-guard-design](./private-guard-design.md)). 새 우회 지적은 구체 입력과 드라이버 해석 근거를 제시할 때만 p1, 이론적 변형은 p3
+- **이음새 결함** — 같은 설정의 기본값을 여러 곳에서 따로 정의, 구현됐지만 소비되지 않는 Gateway·플래그(데드 분기), TDD 가 정한 호출 체인을 `@Value` 직접 읽기 등으로 우회 ([private-pipeline-ops](./private-pipeline-ops.md) §8)
 
 ## p2 — 품질
 
