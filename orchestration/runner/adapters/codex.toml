@@ -12,6 +12,11 @@ prompt_delivery = "argv"
 # codex 는 -o 로 최종 메시지를 직접 파일에 쓴다.
 result = "out_file"
 
+# 모델 가용성 probe (harness models probe). {model} = roles.json 카탈로그 id.
+# read-only 샌드박스·임시 세션 — 파일을 쓰지 않고 응답 1회만 받는다.
+probe = ["codex", "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only",
+         "-m", "{model}", "Reply with exactly: OK"]
+
 [defaults]
 sandbox = "read-only"
 
@@ -42,7 +47,8 @@ full = { sandbox = "danger-full-access" }
 #   계약 검증(harness run done)은 그대로 걸리므로 깨진 산출물이 completed 가 되지는 않는다.
 [failover]
 fallback_to = "claude"
-fallback_model = "sonnet"
+# 대체 모델은 tier 로 지정한다 (claude.toml 주석 참조).
+fallback_tier = "T2"
 exhaustion_patterns = [
   "usage limit",
   "rate.?limit",
@@ -54,6 +60,10 @@ exhaustion_patterns = [
   # quota 계열 문구가 아니라 위 패턴이 하나도 안 걸리고, 출력 파일을 안 써서 파싱 오류로 죽었다.
   # 일시적 용량도 소진과 같이 취급한다 — 기다리는 대신 런타임을 바꾼다.
   "is at capacity",
+  # 관측(2026-11-26): ChatGPT 계정이 받지 않는 모델은 model_not_found 로 거부된다.
+  # 재시도해도 같은 오류라 기다릴 이유가 없다 — 즉시 다른 런타임으로 넘긴다.
+  "model_not_found",
+  "not supported when using",
 ]
 
 [failover.translate.sandbox]

@@ -51,16 +51,16 @@ for rt, spec in (roles.get("runtimes") or {}).items():
         t = (spec.get("tiers") or {}).get(tier)
         check(f"{rt}.tiers.{tier} 정의됨", isinstance(t, dict) and "model" in t, repr(t))
         if isinstance(t, dict) and "model" in t:
-            check(f"{rt}.tiers.{tier} 가 카탈로그의 모델을 가리킨다",
-                  t["model"] in (spec.get("models") or {}), t["model"])
+            check(f"{rt}.tiers.{tier} 후보가 전부 카탈로그의 모델이다",
+                  all(k in (spec.get("models") or {}) for k in h.tier_candidates(t)), t["model"])
 
 print("\ncodex 카탈로그")
 astra = ((roles["runtimes"]["codex"].get("models") or {}).get("astra") or {})
 check("codex.models.astra 등록됨", astra.get("id") == "gpt-6-astra", repr(astra))
-check("astra 는 실호출로 검증됨(verified)", astra.get("verified") is True)
+check("astra 가 T0 첫 후보", h.tier_candidates(roles["runtimes"]["codex"]["tiers"]["T0"])[0] == "astra")
 sol6 = ((roles["runtimes"]["codex"].get("models") or {}).get("sol6") or {})
 check("codex.models.sol6 = gpt-6-sol", sol6.get("id") == "gpt-6-sol", repr(sol6))
-check("sol6 는 실호출로 검증됨(verified)", sol6.get("verified") is True)
+check("sol6 가 T1 첫 후보", h.tier_candidates(roles["runtimes"]["codex"]["tiers"]["T1"])[0] == "sol6")
 
 print("\n교차 리뷰 게이트 라우팅 (cross-review 프로파일)")
 for role in ("review.code", "review.infra"):

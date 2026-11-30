@@ -6,7 +6,9 @@
   harness lint                              정의 정합성 검사 (exit 1 = 오류)
   harness role [ROLE...] [--json]           role 의 (agent, runtime, model, invoke) 해석
   harness rules [PATH...] [--context C]     그 파일에 적용되는 규칙만 산출 (전량 로드 방지)
-  harness graph [--profile P] [--sync]      그래프 노드별 라우팅 해석 (--sync = _routing 주석 갱신)
+  harness graph [--profile P] [--sync]      그래프 노드별 라우팅 해석 (--sync = 폐기된 _routing 주석 제거)
+  harness models <probe [--all] [--runtime R] | status>
+                                            모델 가용성 확인·기록 (사용 불가 후보는 라우팅이 건너뜀)
   harness validate CONTRACT RESULT          산출물이 계약(스키마 + 의미 규칙)을 만족하는지
   harness usage [RUNTIME] [--json]          런타임 사용량·임계 조회 (exit 1 = 임계 초과)
   harness run <new|status|next|dispatch|wave|done|fail|gate|budget>
@@ -137,10 +139,60 @@ def node_roles(node):
     return fanout.get("roles") or [node["role"]]
 
 
-def resolve_routing(roles, role_name, node=None, profile_name=None):
-    """(role, 노드 override, 프로파일) → 최종 (runtime, tier, model_id, effort, agent).
+def tier_candidates(tier):
+    """tier.model 은 모델 키 하나 또는 우선순위 목록이다. 항상 목록으로."""
+    value = (tier or {}).get("model")
+    if isinstance(value, list):
+        return list(value)
+    return [value] if value else []
+
+
+def invoke_model(model):
+    """CLI 에 넘길 모델 값. alias 가 있으면 alias — 최신 모델을 따라가고 낡은 id 로 죽지 않는다."""
+    return model.get("alias") or model.get("id")
+
+
+def availability_status(availability, runtime_name, model_value):
+    entry = ((availability or {}).get("models") or {}).get(f"{runtime_name}:{model_value}") or {}
+    return entry.get("status")
+
+
+def resolve_tier(roles, runtime_name, tier_name, availability=None):
+    """(runtime, tier) → 실제로 쓸 모델. 가용성 기록에서 unavailable 인 후보는 건너뛴다.
+
+    inconclusive(크레딧·rate limit 등)·미확인은 건너뛰지 않는다 — 모델 미지원의 근거가 아니다.
+    후보가 전부 unavailable 이면 model=None, available=False 를 돌려준다 (다른 모델을 추측하지 않는다).
+    """
+    runtime = roles.get("runtimes", {}).get(runtime_name) or {}
+    tier = runtime.get("tiers", {}).get(tier_name) or {}
+    catalog = runtime.get("models", {})
+    candidates, skipped, chosen = [], [], None
+    for key in tier_candidates(tier):
+        model = catalog.get(key) or {}
+        value = invoke_model(model)
+        candidates.append(value)
+        if chosen is None:
+            if value and availability_status(availability, runtime_name, value) == "unavailable":
+                skipped.append(value)
+            else:
+                chosen = (key, model)
+    key, model = chosen or (None, {})
+    return {
+        "model": invoke_model(model) if chosen else None,
+        "model_id": model.get("id"),
+        "model_key": key,
+        "effort": tier.get("effort"),
+        "candidates": candidates,
+        "skipped": skipped,
+        "available": chosen is not None,
+    }
+
+
+def resolve_routing(roles, role_name, node=None, profile_name=None, availability=None):
+    """(role, 노드 override, 프로파일, 가용성 기록) → 최종 (runtime, tier, model, effort, agent).
 
     노드 override 가 있으면 그것이 이기고, 없으면 프로파일 바인딩으로 떨어진다.
+    availability 가 None 이면 후보 첫 번째를 쓴다 (정적 해석 — lint·테스트용).
     """
     profile_name = profile_name or roles.get("active_profile")
     profile = roles.get("bindings", {}).get(profile_name, {})
@@ -149,18 +201,14 @@ def resolve_routing(roles, role_name, node=None, profile_name=None):
     else:
         binding = dict(profile.get(role_name) or profile.get("_default") or {})
         binding["_source"] = "profile"
-    runtime = roles.get("runtimes", {}).get(binding.get("runtime"))
-    if not runtime:
+    if binding.get("runtime") not in roles.get("runtimes", {}):
         return None
-    tier = runtime.get("tiers", {}).get(binding.get("tier")) or {}
-    model = runtime.get("models", {}).get(tier.get("model")) or {}
+    resolved = resolve_tier(roles, binding["runtime"], binding.get("tier"), availability)
     return {
         "role": role_name,
         "runtime": binding["runtime"],
         "tier": binding["tier"],
-        "model": model.get("id"),
-        "model_key": tier.get("model"),
-        "effort": tier.get("effort"),
+        **resolved,
         "agent": roles.get("roles", {}).get(role_name, {}).get("agent"),
         "source": binding["_source"],
     }
@@ -211,6 +259,212 @@ def invoke_command(r, prompt="<프롬프트>", cwd="<worktree>", roles=None):
                 return (f'{{ cat {persona}; echo; echo "{prompt}"; }} | '
                         f'{_shlex.join(argv)}{stdin_marker}')
     return f'현재 세션 런타임에서 {r["agent"]} 페르소나로 직접 수행 (모델 미지정)'
+
+
+# ── 모델 가용성 ──────────────────────────────────────────────────────────────
+# 카탈로그(roles.json)는 "어떤 모델이 있는가", 가용성 기록은 "이 계정이 지금 받는가" 다.
+# 둘을 분리하는 이유: codex 내장 카탈로그가 선택 가능으로 보여 주는 모델(gpt-6.1-sol)을
+# ChatGPT 계정이 model_not_found 로 거부했다 (2026-11-26). 사람이 적는 verified 는 이를 못 따라간다.
+UNAVAILABLE_PATTERNS = [
+    r"model_not_found",
+    r"model is not supported",
+    r"not supported when using",
+    r"does not exist or you do not have access",
+    r"unknown model",
+    r"invalid model",
+    # codex 0.172(provider llm-router)는 모르는 모델명도 다른 모델로 답하고 exit 0 이다 (2026-11-30).
+    # 어느 모델이 답했는지 알 수 없으므로 사용 불가로 본다.
+    r"model metadata for .* not found",
+]
+
+
+def availability_path(path=None):
+    return path or os.environ.get("HARNESS_MODEL_AVAILABILITY") or \
+        os.path.join(HARNESS, "runs", "model-availability.json")
+
+
+def load_availability(path=None):
+    try:
+        data = json.load(open(availability_path(path)))
+    except (OSError, ValueError):
+        return {"models": {}}
+    data.setdefault("models", {})
+    return data
+
+
+def classify_probe(returncode, text):
+    """probe 출력 → ok / unavailable / inconclusive.
+
+    미지원 문구가 있으면 exit code 와 무관하게 unavailable. 그 외 실패(크레딧·rate limit·
+    네트워크)는 모델 문제라는 근거가 없으므로 inconclusive — 후보에서 빼지 않는다.
+    """
+    if any(re.search(p, text or "", re.IGNORECASE) for p in UNAVAILABLE_PATTERNS):
+        return "unavailable"
+    return "ok" if returncode == 0 else "inconclusive"
+
+
+def probe_targets(roles, include_all=False):
+    """probe 할 (runtime, 모델) 목록. 기본은 tier 가 참조하는 후보만, include_all 이면 카탈로그 전체."""
+    targets, seen = [], set()
+    for rt_name, rt in (roles.get("runtimes") or {}).items():
+        catalog = rt.get("models") or {}
+        if include_all:
+            keys = list(catalog)
+        else:
+            keys = [k for t in (rt.get("tiers") or {}).values() for k in tier_candidates(t)]
+        for key in keys:
+            value = invoke_model(catalog.get(key) or {})
+            if not value or (rt_name, value) in seen:
+                continue
+            seen.add((rt_name, value))
+            targets.append({"runtime": rt_name, "model_key": key, "model": value})
+    return targets
+
+
+def probe_argv(runtime_name, model_value, adapters=None):
+    if adapters is None:
+        ad = load_runner("adapter")
+        adapters = ad.load_adapters() if ad else {}
+    template = (adapters.get(runtime_name) or {}).get("probe")
+    if not template:
+        return None
+    return [part.replace("{model}", model_value) for part in template]
+
+
+def default_probe_runner(argv, timeout):
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL, cwd=os.path.join(HARNESS, "runs")
+                              if os.path.isdir(os.path.join(HARNESS, "runs")) else HARNESS)
+    except FileNotFoundError:
+        return 127, "command not found"
+    except subprocess.TimeoutExpired:
+        return 124, "timeout"
+    return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+
+
+def probe_models(roles, targets, runner=None, path=None, timeout=180):
+    """대상 모델마다 최소 호출을 보내 분류 결과를 가용성 기록에 병합한다.
+
+    외부 응답 원문은 저장하지 않는다 (private-log-safety) — 분류 라벨과 시각만 남긴다.
+    """
+    runner = runner or default_probe_runner
+    data = load_availability(path)
+    try:
+        ad = load_runner("adapter")
+        adapters = ad.load_adapters() if ad else {}
+    except Exception:  # noqa: BLE001
+        adapters = {}
+    for target in targets:
+        key = f"{target['runtime']}:{target['model']}"
+        argv = probe_argv(target["runtime"], target["model"], adapters)
+        if not argv:
+            status, rc = "inconclusive", None
+        else:
+            rc, text = runner(argv, timeout)
+            status = classify_probe(rc, text)
+        data["models"][key] = {"status": status, "exit": rc, "model_key": target["model_key"],
+                               "checked_at": now_iso()}
+    data["updated_at"] = now_iso()
+    target_path = availability_path(path)
+    os.makedirs(os.path.dirname(target_path), exist_ok=True)
+    with open(target_path, "w") as handle:
+        json.dump(data, handle, ensure_ascii=False, indent=2)
+    return data
+
+
+def preflight_models(roles, graph, profile, availability):
+    """run 시작 전 모든 노드의 모델 해석. (errors, warnings).
+
+    오류 = 후보가 전부 unavailable 로 확인된 role. 경고 = 고른 모델이 미확인·inconclusive.
+    """
+    errs, warns = [], []
+    for n in graph.get("nodes", []):
+        for role_name in node_roles(n):
+            r = resolve_routing(roles, role_name, n, profile, availability)
+            if not r:
+                continue
+            if not r["available"]:
+                errs.append(f"{n['id']} ({role_name}): {r['runtime']}/{r['tier']} 후보 "
+                            f"{r['candidates']} 가 전부 사용 불가로 확인됨")
+                continue
+            if r["model"] is None:
+                continue  # host 런타임 — 모델을 지정하지 않는다
+            status = availability_status(availability, r["runtime"], r["model"])
+            if status != "ok":
+                warns.append(f"{n['id']} ({role_name}): {r['runtime']}:{r['model']} "
+                             f"{'미확인' if status is None else status}")
+    return errs, warns
+
+
+def fallback_models(roles, runtime_name, profile, availability):
+    """이 런타임이 소진됐을 때 넘어갈 런타임의 모델. 어댑터 failover.fallback_tier 를 해석한다."""
+    ad = load_runner("adapter")
+    try:
+        adapters = ad.load_adapters() if ad else {}
+    except Exception:  # noqa: BLE001
+        return {}
+    failover = (adapters.get(runtime_name) or {}).get("failover") or {}
+    target, tier = failover.get("fallback_to"), failover.get("fallback_tier")
+    if not target or not tier:
+        return {}
+    resolved = resolve_tier(roles, target, tier, availability)
+    return {target: resolved["model"]} if resolved["model"] else {}
+
+
+def lint_tier_models(rt_name, spec):
+    models = spec.get("models", {})
+    for tier in TIERS:
+        t = spec.get("tiers", {}).get(tier)
+        if not isinstance(t, dict) or "model" not in t:
+            err(f"roles.json: runtime '{rt_name}' 의 tier {tier} 가 {{model, effort?}} 객체가 아님")
+            continue
+        candidates = tier_candidates(t)
+        if not candidates:
+            err(f"roles.json: runtime '{rt_name}' 의 tier {tier} 후보 모델이 비어 있음")
+        for key in candidates:
+            if key not in models:
+                err(f"roles.json: runtime '{rt_name}' 의 tier {tier} 가 카탈로그에 없는 모델 "
+                    f"'{key}' 을 가리킴")
+
+
+def lint_graph_routing_free(fname, graph):
+    """그래프에는 모델 이름을 적지 않는다 — 해석은 `harness graph`·`harness role` 이 한다."""
+    for n in graph.get("nodes", []):
+        if "_routing" in n:
+            err(f"{fname}#{n.get('id')}: _routing 주석 금지 — 모델은 roles.json 이 정하고 "
+                f"`harness graph` 가 보여 준다 (적어 두면 바인딩과 어긋난다)")
+
+
+def cmd_models(args):
+    roles = load("roles.json")
+    if not roles:
+        return err("roles.json 없음") or 1
+    sub = args[0] if args else "status"
+    if sub == "probe":
+        targets = probe_targets(roles, include_all="--all" in args)
+        if "--runtime" in args:
+            wanted = args[args.index("--runtime") + 1]
+            targets = [t for t in targets if t["runtime"] == wanted]
+        print(f"probe 대상 {len(targets)}개 — 모델마다 최소 호출 1회")
+        data = probe_models(roles, targets)
+        for t in targets:
+            entry = data["models"][f"{t['runtime']}:{t['model']}"]
+            mark = {"ok": ok, "unavailable": err}.get(entry["status"], warn)
+            mark(f"{t['runtime']}:{t['model']} ({t['model_key']}) — {entry['status']}")
+        info(f"기록: {availability_path()}")
+        # unavailable 은 정상 결과다 (라우팅이 건너뛴다). probe 자체 오류만 실패로 본다.
+        return 0
+    if sub == "status":
+        data = load_availability()
+        print(f"가용성 기록: {availability_path()} (갱신 {data.get('updated_at', '없음')})")
+        for t in probe_targets(roles, include_all=True):
+            entry = data["models"].get(f"{t['runtime']}:{t['model']}") or {}
+            print(f"  {t['runtime'] + ':' + t['model']:<28} {entry.get('status', '미확인'):<13} "
+                  f"{entry.get('checked_at', '')}")
+        return 0
+    print("사용법: harness models <probe [--all] [--runtime R] | status>")
+    return 2
 
 
 # ── 런타임 사용량 예산 ────────────────────────────────────────────────────────
@@ -360,16 +614,7 @@ def lint_roles():
             if rt == "claude" and not m.get("alias"):
                 err(f"roles.json: claude 모델 '{mkey}' 에 alias 없음 "
                     f"— Agent 툴은 alias 만 받는다")
-            if m.get("verified") is False:
-                warn(f"roles.json: runtime '{rt}' 의 모델 '{mkey}'({m.get('id')}) 미검증 "
-                     f"— 첫 호출 전 id 확인 필요")
-        for tier in TIERS:
-            t = spec.get("tiers", {}).get(tier)
-            if not isinstance(t, dict) or "model" not in t:
-                err(f"roles.json: runtime '{rt}' 의 tier {tier} 가 {{model, effort?}} 객체가 아님")
-            elif t["model"] not in models:
-                err(f"roles.json: runtime '{rt}' 의 tier {tier} 가 카탈로그에 없는 모델 "
-                    f"'{t['model']}' 을 가리킴")
+        lint_tier_models(rt, spec)
 
     names = set(roles.get("roles", {}))
     for role, spec in roles.get("roles", {}).items():
@@ -444,6 +689,7 @@ def lint_graphs(roles):
             continue
         g = load(os.path.join(graph_dir, fname))
         nodes = {n["id"]: n for n in g.get("nodes", [])}
+        lint_graph_routing_free(fname, g)
         max_req = 0
         for nid, n in nodes.items():
             where = f"{fname}#{nid}"
@@ -463,15 +709,8 @@ def lint_graphs(roles):
                 for cand in fanout.get("roles", []):
                     if cand not in role_names:
                         err(f"{where}: fanout.roles 가 존재하지 않는 role '{cand}' 를 참조")
-            if roles:
-                expected = expected_routing(roles, n)
-                if expected is None:
-                    err(f"{where}: 라우팅 해석 실패 — 바인딩을 확인하세요")
-                elif "_routing" not in n:
-                    warn(f"{where}: _routing 주석 없음 — `harness graph --sync` 로 채우세요")
-                elif n["_routing"] != expected:
-                    warn(f"{where}: _routing 이 현재 바인딩과 불일치 (stale) "
-                         f"— `harness graph --sync` 로 갱신하세요")
+            if roles and expected_routing(roles, n) is None:
+                err(f"{where}: 라우팅 해석 실패 — 바인딩을 확인하세요")
             override = {k: n.get(k) for k in ("runtime", "tier")}
             if any(v is not None for v in override.values()):
                 if None in override.values():
@@ -1110,12 +1349,13 @@ def cmd_role(args):
         return err(f"존재하지 않는 프로파일: {profile}") or 1
     wanted = [a for a in args if not a.startswith("--") and a != profile] or sorted(roles["roles"])
     as_json = "--json" in args
+    availability = load_availability()
     out = []
     for name in wanted:
         if name not in roles["roles"]:
             err(f"존재하지 않는 role: {name}")
             continue
-        r = resolve_routing(roles, name, None, profile)
+        r = resolve_routing(roles, name, None, profile, availability)
         if not r:
             err(f"라우팅 해석 실패: {name}")
             continue
@@ -1133,8 +1373,11 @@ def cmd_role(args):
     for r in out:
         print(f"{r['role']}  ({r['requires']})")
         print(f"  runtime : {r['runtime']}/{r['tier']}")
-        print(f"  model   : {r['model'] or '런타임 기본'}"
-              + (f"  effort={r['effort']}" if r.get("effort") else ""))
+        model = r["model"] or ("사용 불가 — 후보 전부 unavailable" if not r["available"]
+                                else "런타임 기본")
+        print(f"  model   : {model}"
+              + (f"  effort={r['effort']}" if r.get("effort") else "")
+              + (f"  (건너뜀: {', '.join(r['skipped'])})" if r.get("skipped") else ""))
         print(f"  agent   : agents/{r['agent']}.md")
         print(f"  invoke  : {r['invoke']}")
     return 1 if errors else 0
@@ -1144,29 +1387,14 @@ def cmd_role(args):
 ROUTING_RE = re.compile(r'\n[ \t]*"_routing":[ \t]*(?:"[^"]*"|\[[^\]]*\]),')
 
 
-def sync_routing(path, expected_by_node):
-    """그래프 파일의 _routing 주석을 갱신한다. 손으로 맞춘 포맷을 보존하려고
-    json.dump 로 전체를 다시 쓰지 않고, 노드마다 tier 줄 뒤에 텍스트로 끼워 넣는다."""
-    text = ROUTING_RE.sub("", open(path).read())
-    out, idx = [], 0
-    order = list(expected_by_node.items())
-    for line in text.split("\n"):
-        out.append(line)
-        stripped = line.strip()
-        if stripped.startswith('"tier":') and idx < len(order):
-            indent = line[: len(line) - len(line.lstrip())]
-            value = order[idx][1]
-            idx += 1
-            if isinstance(value, list):
-                out.append(f'{indent}"_routing": [')
-                for i, item in enumerate(value):
-                    comma = "," if i < len(value) - 1 else ""
-                    out.append(f'{indent}  {json.dumps(item, ensure_ascii=False)}{comma}')
-                out.append(f'{indent}],')
-            else:
-                out.append(f'{indent}"_routing": {json.dumps(value, ensure_ascii=False)},')
-    open(path, "w").write("\n".join(out))
-    return idx
+def strip_routing(path):
+    """그래프 파일에서 _routing 주석을 지운다 (폐기된 필드 — 모델은 roles.json 이 정한다).
+    손으로 맞춘 포맷을 보존하려고 json.dump 로 다시 쓰지 않고 해당 줄만 지운다."""
+    text = open(path).read()
+    stripped, count = ROUTING_RE.subn("", text)
+    if count:
+        open(path, "w").write(stripped)
+    return count
 
 
 def cmd_graph(args):
@@ -1177,6 +1405,7 @@ def cmd_graph(args):
     if profile not in roles.get("bindings", {}):
         return err(f"존재하지 않는 프로파일: {profile}") or 1
     sync = "--sync" in args
+    availability = load_availability()
     graph_dir = os.path.join(HARNESS, "orchestration")
     targets = [a for a in args if a.endswith(".json")] or \
               [os.path.join(graph_dir, f) for f in sorted(os.listdir(graph_dir)) if f.endswith(".json")]
@@ -1189,28 +1418,30 @@ def cmd_graph(args):
         header = f"{'노드':<14} {'role':<18} {'runtime/tier':<14} {'모델':<16} {'agent'}"
         print(header)
         print("-" * len(header))
-        expected_by_node = {}
         for n in g["nodes"]:
-            expected_by_node[n["id"]] = expected_routing(roles, n, profile)
             for i, role_name in enumerate(node_roles(n)):
-                r = resolve_routing(roles, role_name, n, profile)
+                r = resolve_routing(roles, role_name, n, profile, availability)
                 if not r:
                     err(f"{n['id']}: 라우팅 해석 실패 (role={role_name})")
                     continue
-                model = r["model"] or "런타임 기본"
+                if not r["available"]:
+                    model = "사용 불가!"
+                else:
+                    model = r["model"] or "런타임 기본"
                 if r["effort"]:
                     model += f"/{r['effort']}"
                 mark = "" if r["source"] == "profile" else " *"
+                if r.get("skipped"):
+                    mark += f"  (건너뜀: {', '.join(r['skipped'])})"
                 gate = "  ⛔ 사용자 게이트" if i == 0 and n.get("gate") else ""
                 nid = n["id"] if i == 0 else ""
                 print(f"{nid:<14} {role_name:<18} {r['runtime'] + '/' + r['tier']:<14} "
                       f"{model:<16} {r['agent']}{mark}{gate}")
         if sync:
-            count = sync_routing(path, expected_by_node)
-            ok(f"_routing {count}개 갱신 — {os.path.basename(path)}")
-    if not sync:
-        info("\n* = 노드 override (프로파일 바인딩이 아님)")
-        info("그래프의 _routing 주석을 갱신하려면: harness graph --sync")
+            count = strip_routing(path)
+            ok(f"폐기된 _routing {count}개 제거 — {os.path.basename(path)}")
+    info("\n* = 노드 override (프로파일 바인딩이 아님)")
+    info("모델 가용성은 `harness models probe` 로 갱신한다 — 사용 불가 후보는 자동으로 건너뛴다")
     return 1 if errors else 0
 
 
@@ -1540,7 +1771,8 @@ def reroute_runtime(roles, role_name, routing, forbidden, adapters):
         if candidate in forbidden:
             continue
         moved = resolve_routing(roles, role_name,
-                                {"runtime": candidate, "tier": routing["tier"]}, None)
+                                {"runtime": candidate, "tier": routing["tier"]}, None,
+                                load_availability())
         if moved and moved.get("model"):
             return moved
     return None
@@ -1558,7 +1790,8 @@ def build_node_spec(state, graph, roles, nid):
     node = state["nodes"][nid]
     graph_node = base_spec(graph_nodes, nid)
     role_name = node.get("role") or graph_node.get("role")
-    routing = resolve_routing(roles, role_name, graph_node, state["profile"])
+    availability = load_availability()
+    routing = resolve_routing(roles, role_name, graph_node, state["profile"], availability)
     if not routing:
         return None
 
@@ -1607,6 +1840,14 @@ def build_node_spec(state, graph, roles, nid):
         spec["_rerouted"] = rerouted
     if blocked:
         spec["_cross_review_blocked"] = True
+    if routing.get("skipped"):
+        spec["_model_skipped"] = routing["skipped"]
+    if not routing.get("available", True):
+        spec["_model_unavailable"] = routing.get("candidates")
+    # failover 대상 런타임의 모델 — 어댑터 fallback_tier 를 가용성 기록으로 해석한다.
+    fallback = fallback_models(roles, routing["runtime"], state["profile"], availability)
+    if fallback:
+        spec["_fallback_models"] = fallback
 
     # fanout 자식이면 자기 티켓 데이터를 싣는다. 없으면 18개 자식이 **전부 같은 프롬프트**를
     # 받아 자기가 무슨 티켓인지 모른다 (구현 중 실제로 발생시켜 잡았다).
@@ -1688,6 +1929,13 @@ def dispatch_ready(state, graph, roles, dry_run=False, max_parallel=4,
                 f"({', '.join(spec.get('_forbidden_runtimes') or [])}) — "
                 "어느 런타임으로 리뷰해도 작성자와 맹점을 공유합니다. 다른 런타임을 "
                 "확보하거나, 맹점 공유를 감수할지 사용자가 결정해야 합니다")
+            blocked_xreview.append(nid)
+            continue
+        if spec.get("_model_unavailable"):
+            # 모델을 비운 채 돌리면 런타임 기본 모델로 흘러간다 — 그것도 미지원일 수 있다.
+            err(f"{nid}: {spec['runtime']} 후보 모델 {spec['_model_unavailable']} 가 전부 "
+                "사용 불가로 확인됐습니다 — harness models probe 로 재확인하거나 "
+                "roles.json tier 후보를 추가하세요")
             blocked_xreview.append(nid)
             continue
         if spec["runtime"] not in adapters:
@@ -2035,6 +2283,19 @@ def cmd_run(args):
 
         # seed 는 run 생성 **전에** 검증한다. 실패한 뒤 빈 run 이 남으면 load_state() 가
         # 그것을 집어 다음 명령이 엉뚱한 상태를 읽는다 (구현 중 실제로 겪었다).
+        # 모델 가용성 사전 점검 — 노드가 실행 도중 model_not_found 로 죽기 전에 막는다.
+        model_errs, model_warns = preflight_models(roles, graph, profile, load_availability())
+        for message in model_warns:
+            warn(f"모델 {message}")
+        if model_errs:
+            for message in model_errs:
+                err(f"모델 사용 불가 — {message}")
+            print("  다음 중 하나로 진행하세요:")
+            print("  - harness models probe  (가용성 재확인 — 일시적 실패였다면 갱신된다)")
+            print("  - roles.json 해당 tier 에 사용 가능한 후보 모델 추가")
+            print("  - harness run new ... --profile claude-only  (codex 를 쓰지 않는 프로파일)")
+            return 1
+
         seed = opt("--seed-plan")
         seed_plan_data = None
         if seed:
@@ -2373,8 +2634,8 @@ def rubric_checks():
 
         ("H. 문서 정합성", 10, "에이전트 필수 섹션", agents_have_sections),
         ("H. 문서 정합성", 10, "스킬 requires·roles 선언", skills_declare),
-        ("H. 문서 정합성", 10, "그래프 _routing 주석 최신", lambda: not any(
-            "_routing" in w for w in warns)),
+        ("H. 문서 정합성", 10, "그래프에 모델 이름 없음 (_routing 폐기)", lambda: not any(
+            "_routing" in m for m in errors + warns)),
     ]
 
 
@@ -2660,6 +2921,7 @@ def cmd_test(args):
 
 
 COMMANDS = {"build": cmd_build, "link": cmd_link, "lint": cmd_lint, "usage": cmd_usage,
+            "models": cmd_models,
             "role": cmd_role, "rules": cmd_rules, "graph": cmd_graph,
             "validate": cmd_validate,
             "run": cmd_run, "score": cmd_score, "doctor": cmd_doctor,

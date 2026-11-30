@@ -2,51 +2,47 @@
   "version": "2.0.0",
   "_doc": "role → (agent, runtime, tier) 바인딩. 스킬·그래프는 구체 agent를 참조하지 않고 role만 참조한다. runtime(어느 LLM)과 tier(그 안의 성능 등급)는 별개 축이다 — 한 필드에 섞지 않는다. 근거: docs/decisions/0002-llm-runtime-routing.md",
 
+  "_availability_doc": "카탈로그(models)는 '어떤 모델이 있는가', 가용성 기록(runs/model-availability.json, `harness models probe` 가 갱신)은 '이 계정이 지금 받는가' 다. 사람이 적는 verified 는 계정·CLI 변화를 못 따라가서 폐기했다 (2026-11-30). tier.model 은 우선순위 후보 목록이고, 라우팅은 unavailable 로 확인된 후보를 건너뛴다. 후보가 전부 unavailable 이면 run new 가 시작을 거부한다.",
+
   "runtimes": {
     "claude": {
       "level": "L2",
       "invoke": "Agent(subagent_type=<agent>, model=<models[].alias>)",
-      "_invoke_note": "Agent 툴의 model 파라미터는 alias 만 받는다. 전체 id(claude-opus-5)를 넘기면 거부된다",
+      "_invoke_note": "Agent 툴·헤드리스 CLI 모두 alias 로 부른다. alias 는 최신 모델을 따라가므로 id 가 낡아도 호출이 죽지 않는다. id 는 기록용이다",
       "models": {
-        "opus":   { "id": "claude-opus-5",              "alias": "opus",   "verified": true },
-        "sonnet": { "id": "claude-sonnet-5",            "alias": "sonnet", "verified": true },
-        "haiku":  { "id": "claude-haiku-4-5-20251001",  "alias": "haiku",  "verified": true },
-        "fable":  { "id": "claude-fable-5",             "alias": "fable",  "verified": true,
+        "opus":   { "id": "claude-opus-5-5",   "alias": "opus" },
+        "sonnet": { "id": "claude-sonnet-5-5", "alias": "sonnet" },
+        "haiku":  { "id": "claude-haiku-5-5",  "alias": "haiku" },
+        "fable":  { "id": "claude-fable-5-2",  "alias": "fable",
                     "_note": "tier 미배정 — 서열 미확정. 노드 override 로만 사용한다" }
       },
       "tiers": {
         "T0": { "model": "opus",   "_note": "claude 는 opus 위 등급이 없다 — T1 과 같은 모델을 가리키는 자리 표시" },
         "T1": { "model": "opus" },
-        "T2": { "model": "sonnet" },
-        "T3": { "model": "haiku" }
+        "T2": { "model": ["sonnet", "opus"] },
+        "T3": { "model": ["haiku", "sonnet"] }
       }
     },
     "codex": {
       "level": "L1",
       "invoke": "codex exec -m <models[].id> -c model_reasoning_effort=<tiers[].effort> -C <worktree>",
       "_invoke_note": "spawn_subagent 없음(L1) — fanout·wave 병렬을 스스로 열 수 없다. 단발 호출로 소비한다",
+      "_probe_note": "2026-11-30 probe (codex-cli 0.172.0, provider llm-router): 아래 5개 ok. 라우터는 CLI 메타데이터에 없는 모델명도 다른 모델로 답하고 exit 0 이라, 'Model metadata ... not found' 경고를 unavailable 로 분류한다. 그 기준으로 gpt-5.4·gpt-5.4-mini·gpt-5.3-codex·gpt-5.2-codex 가 unavailable 이라 카탈로그에서 뺐다",
       "models": {
-        "astra": { "id": "gpt-6-astra", "verified": true,
-                   "_note": "codex exec 실호출로 확인 (2026-09-07). CLI 내장 카탈로그 등록 모델 — priority 1, minimal_client_version 0.153.0, context 272k/max 872k, effort low~ultra" },
-        "sol6":  { "id": "gpt-6-sol",     "verified": true,
-                   "_note": "codex exec 실호출로 확인 (2026-10-07, codex-cli 0.159.2). CLI 카탈로그 priority 3, context 272k, effort low~ultra. T1 전체를 5.6-sol 에서 상향" },
-        "sol":   { "id": "gpt-5.6-sol",   "verified": true,
-                   "_note": "레거시 — 2026-10-07 T1 을 sol6(gpt-6-sol)로 상향. codex exec 실호출로 확인 (2026-08-13)" },
-        "terra": { "id": "gpt-5.6-terra", "verified": true,
-                   "_note": "~/.codex/config.toml 현재 기본값" },
-        "luna":  { "id": "gpt-5.6-luna",  "verified": true,
-                   "_note": "codex exec 실호출로 확인 (2026-08-13)" },
-        "5.4":       { "id": "gpt-5.4",           "verified": true,  "_note": "레거시 — 세션 기록 확인" },
-        "5.4-mini":  { "id": "gpt-5.4-mini",      "verified": true,  "_note": "레거시" },
-        "5.3-codex": { "id": "gpt-5.3-codex",     "verified": true,  "_note": "레거시 — config.toml 이 5.4 로 마이그레이션 고지" },
-        "5.2-codex": { "id": "gpt-5.2-codex",     "verified": true,  "_note": "레거시 — 5.3-codex 로 마이그레이션 고지" }
+        "astra": { "id": "gpt-6-astra",
+                   "_note": "CLI 내장 카탈로그 등록 모델 — context 272k/max 872k, effort low~ultra" },
+        "sol6":  { "id": "gpt-6-sol",
+                   "_note": "context 272k, effort low~ultra. 2026-10-07 T1 을 5.6-sol 에서 상향" },
+        "sol":   { "id": "gpt-5.6-sol",   "_note": "레거시 — T0·T1·T2 의 대체 후보로만 남긴다" },
+        "terra": { "id": "gpt-5.6-terra" },
+        "luna":  { "id": "gpt-5.6-luna" }
       },
-      "_tier_axis_note": "codex 는 모델과 reasoning effort 두 손잡이를 함께 쓴다. 등급은 둘의 조합이다",
+      "_tier_axis_note": "codex 는 모델과 reasoning effort 두 손잡이를 함께 쓴다. 등급은 둘의 조합이다. model 은 우선순위 후보 목록 — 앞 후보가 unavailable 이면 같은 런타임의 다음 후보로 넘어가 교차 리뷰를 유지한다",
       "tiers": {
-        "T0": { "model": "astra", "effort": "high" },
-        "T1": { "model": "sol6",  "effort": "high" },
-        "T2": { "model": "terra", "effort": "medium" },
-        "T3": { "model": "luna",  "effort": "low" }
+        "T0": { "model": ["astra", "sol6"], "effort": "high" },
+        "T1": { "model": ["sol6", "sol"],   "effort": "high" },
+        "T2": { "model": ["terra", "sol"],  "effort": "medium" },
+        "T3": { "model": ["luna", "terra"], "effort": "low" }
       }
     },
     "host": {
@@ -55,7 +51,7 @@
       "invoke": "현재 메인 세션 런타임 그대로",
       "_invoke_note": "모델·등급을 지정하지 않는다. 등급 지정을 지원하지 않는 런타임용 탈출구",
       "models": {
-        "default": { "id": null, "verified": true, "_note": "런타임 기본 모델" }
+        "default": { "id": null, "_note": "런타임 기본 모델" }
       },
       "tiers": {
         "T0": { "model": "default" },

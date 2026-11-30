@@ -11,7 +11,7 @@ skills를 엮어 하나의 워크플로우를 구성한다. 그래프가 **다�
 | `role` | ✅ | 수행 역할. **구체 agent를 직접 쓰지 않는다** — `roles.json`이 바인딩 |
 | `runtime` | ✅ | 어느 LLM에서 도는가 (`claude`·`codex`·`host`). `null`이면 `roles.json`의 active_profile 바인딩 사용. 노드별 override용 |
 | `tier` | ✅ | 성능 등급 (`T1`·`T2`·`T3`). `null`이면 바인딩 사용. **runtime과 별개 축이다** — 한 필드에 섞지 않는다 |
-| `_routing` | — | 해석된 라우팅 주석 (`role → runtime/tier → 모델 · agent`). **손으로 쓰지 않는다** — `harness graph --sync`가 채우고 lint가 드리프트를 잡는다 |
+| ~~`_routing`~~ | — | **폐기 (2026-11-30)** — 그래프에 모델 이름을 적으면 바인딩·가용성과 어긋난다. lint 가 오류로 잡는다. 해석 결과는 `harness graph` 로 본다 |
 | `requires` | ✅ | 최소 적합성 레벨 (L0/L1/L2). 못 채우면 강등 사다리 |
 | `inputs` | ✅ | 선행 노드 id 배열. 빈 배열이면 시작 노드. **같은 inputs를 가진 노드는 병렬** |
 | `output_contract` | ✅ | `contracts/*.schema.json`. 종료 시 검증 |
@@ -99,12 +99,12 @@ harness run dispatch --dry-run   # 실행 없이 디스패치 계획만
 
 ## 라우팅 확인
 
-노드가 **어느 LLM·어느 모델로 도는지**는 `roles.json`의 active_profile이 정하고, 그래프는 `_routing` 주석으로 그 결과를 드러낸다. 노드에 `runtime`/`tier`를 하드코딩하면 프로파일 전환(`claude-only`·`portable`)이 무력화되므로, **override는 그 노드만 예외일 때**만 쓴다.
+노드가 **어느 LLM·어느 모델로 도는지**는 `roles.json`의 active_profile이 정하고, 그래프에는 결과를 적지 않는다 — `harness graph` 가 가용성 기록까지 반영해 보여 준다. 노드에 `runtime`/`tier`를 하드코딩하면 프로파일 전환(`claude-only`·`portable`)이 무력화되므로, **override는 그 노드만 예외일 때**만 쓴다.
 
 ```bash
 bin/harness graph                          # active_profile 기준 노드별 라우팅 표
 bin/harness graph --profile claude-only    # 다른 프로파일로 해석했을 때
-bin/harness graph --sync                   # 그래프의 _routing 주석 갱신
+bin/harness models probe                   # 계정이 받는 모델인지 실측 (runs/model-availability.json)
 ```
 
 ### 사용량 예산 — 런타임 페일오버
@@ -129,5 +129,5 @@ bin/harness usage codex --json
 
 ```bash
 bin/harness lint    # role·contract 실재, DAG 순환, requires 정합,
-                    # 바인딩 값(runtime/tier/모델), fanout role_from·roles, _routing 드리프트
+                    # 바인딩 값(runtime/tier/모델), fanout role_from·roles, 그래프 _routing 금지
 ```

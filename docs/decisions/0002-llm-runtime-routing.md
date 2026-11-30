@@ -184,3 +184,13 @@
 - **`fable` 위치 미확정.** 카탈로그에만 두고 tier에 넣지 않았다. eval로 opus·sonnet 대비 위치를 재면 등급에 편입한다.
 - **codex 훅 stdin shape 미검증.** shape가 다르면 게이트가 조용히 exit 0으로 빠진다. 이 배정은 codex를 쓰기 경로에서 뺐지만, codex가 메인 세션을 잡는 구성에서는 여전히 위험이다.
 - **`prd.author` 는 2026-10-07 T1(sol6 = gpt-6-sol · high)로 상향했다. `qa` T2는 조정 여지가 있다.** 산출물 품질이 낮으면 T1으로 올린다 — 판단 근거는 eval 리포트로 남긴다.
+
+## 갱신 (2026-11-30) — 모델 가용성 실측
+
+- **`_routing` 주석 폐기.** 생성 주석이라도 `--sync` 를 잊으면 낡은 모델 이름이 그래프에 남아 "하드코딩된 것처럼" 읽혔다. 그래프에는 모델 이름을 적지 않고 lint 가 오류로 잡는다. 해석은 `harness graph`·`harness role` 로 본다.
+- **`verified` 폐기 → 가용성 기록.** codex 카탈로그가 선택 가능으로 보여 주던 `gpt-6.1-sol` 을 ChatGPT 계정이 `model_not_found` 로 거부했다 (2026-11-26). 사람이 한 번 적는 값은 계정·CLI 변화를 못 따라간다. `harness models probe` 가 후보마다 최소 호출로 ok / unavailable / inconclusive 를 `runs/model-availability.json` 에 기록한다. 크레딧·rate limit 은 inconclusive — 모델 미지원 근거가 아니다.
+- **codex 0.172(provider llm-router)는 모르는 모델명에도 exit 0 으로 답한다.** 유일한 신호가 `Model metadata for ... not found` 경고라 unavailable 로 분류한다. 이 기준으로 gpt-5.4·5.4-mini·5.3-codex·5.2-codex 가 unavailable → 카탈로그에서 제거.
+- **tier.model = 우선순위 후보 목록.** unavailable 후보는 같은 런타임의 다음 후보로 넘어간다 (교차 리뷰 유지). 후보가 전부 unavailable 이면 `run new` 가 시작을 거부하고, 실행 중이면 dispatch 가 그 노드를 막는다 — 런타임 기본 모델로 흘리지 않는다.
+- **claude 는 alias 로 호출.** 헤드리스 `--model` 에도 alias 를 넘긴다. id 는 기록용.
+- **어댑터 failover 모델은 `fallback_tier`.** 리터럴 모델 id 를 어댑터에 두지 않는다.
+- 모델 미지원 문구(`model_not_found`·`not supported when using`)는 codex 어댑터의 failover 신호다 — 재시도해도 같은 오류라 즉시 다른 런타임으로 넘긴다.

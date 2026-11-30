@@ -48,7 +48,7 @@ cp secrets.local.example.json secrets.local.json   # 있으면. 없으면 아래
 Codex를 안 쓸 거면 `roles.json`의 `active_profile`을 `claude-only`로 바꾸고:
 
 ```bash
-bin/harness graph --sync && bin/harness lint
+bin/harness models probe && bin/harness lint
 ```
 
 ## 4. 진단

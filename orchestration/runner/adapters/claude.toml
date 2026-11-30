@@ -26,6 +26,10 @@ envelope_error_key = "is_error"
 # 키에 크레딧이 없으면 **모든 claude 노드가 "Credit balance is too low" 로 실패**한다
 # (2026-08-27 실측: 헤드리스 호출 전량 실패 → 키를 걷어내면 정상 동작).
 # 부모 셸의 환경은 건드리지 않는다 — 자식 프로세스에만 적용된다.
+
+# 모델 가용성 probe (harness models probe). {model} = alias. 도구 없이 1턴만 응답받는다.
+probe = ["claude", "-p", "Reply with exactly: OK", "--model", "{model}", "--max-turns", "1"]
+
 [env]
 unset = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
 
@@ -68,8 +72,9 @@ full = { permission_mode = "bypassPermissions" }
 # 여기는 노드가 실제로 죽은 뒤에 넘긴다. 둘 다 필요하다.
 [failover]
 fallback_to = "codex"
-# 대체 런타임의 모델 id. 노드의 model("opus" 등)은 claude 전용이라 그대로 넘길 수 없다.
-fallback_model = "gpt-5.6-terra"
+# 대체 런타임의 모델은 tier 로 지정한다. bin/harness 가 roles.json 카탈로그와 가용성 기록
+# (harness models probe)으로 해석해 spec 에 싣는다 — 모델 id 를 여기 적으면 카탈로그와 어긋난다.
+fallback_tier = "T2"
 # stdout+stderr 에 대해 대소문자 무시로 검사한다.
 # 주의: 일시적 rate limit 도 걸린다 — 기다리는 대신 런타임을 바꾸는 선택이다.
 exhaustion_patterns = [
@@ -93,3 +98,4 @@ dontAsk = { key = "sandbox", value = "read-only" }
 acceptEdits = { key = "sandbox", value = "workspace-write" }
 # 구현 노드가 쓰는 모드. codex 로 넘어가도 빌드 도구가 홈 캐시를 쓸 수 있어야 한다.
 bypassPermissions = { key = "sandbox", value = "danger-full-access" }
+

@@ -146,6 +146,11 @@ check("존재하지 않는 모델 → unavailable",
 check("크레딧 부족 → inconclusive (모델 문제 아님)",
       C(1, "Credit balance is too low") == "inconclusive")
 check("rate limit → inconclusive", C(1, "429 Too Many Requests: rate limit") == "inconclusive")
+# 2026-11-30 관측: codex 0.172 (provider llm-router) 는 존재하지 않는 모델명도 exit 0 으로
+# 응답한다. 유일한 신호가 이 경고다 — 실제로 어느 모델이 답했는지 모르므로 사용 불가로 본다.
+check("CLI 가 모델 메타데이터를 모르면 unavailable (라우터가 다른 모델로 응답)",
+      C(0, "warning: Model metadata for `gpt-nonexistent-9` not found. Defaulting to fallback "
+           "metadata; this can degrade performance and cause issues.\ncodex\nOK") == "unavailable")
 check("exit 0 이어도 미지원 문구면 unavailable",
       C(0, "error: model is not supported when using Codex") == "unavailable")
 
@@ -239,6 +244,60 @@ with tempfile.TemporaryDirectory() as tmp:
     check("다음 행동 안내 (probe·프로파일)",
           "models probe" in proc.stdout and "--profile" in proc.stdout, proc.stdout[-400:])
 
+print("\n── 7b. 실행 직전에도 사용 불가 모델로 돌리지 않는다 ──")
+with tempfile.TemporaryDirectory() as tmp:
+    path = os.path.join(tmp, "availability.json")
+    json.dump(dead_all, open(path, "w"))
+    os.environ["HARNESS_MODEL_AVAILABILITY"] = path
+    # 실제 codex 사용량이 예산 게이트를 열면 이 검사와 무관하게 dispatch 가 멈춘다 — 고정한다.
+    os.environ["HARNESS_CODEX_USAGE_PERCENT"] = "0"
+    graph_doc = h.load("orchestration/private-feature.json")
+    run_id = "test-model-availability-0000"
+    state = {"run_id": run_id, "graph": "orchestration/private-feature.json",
+             "profile": "cross-review", "level": "L2", "objective": "x", "nodes": {}}
+    for n in graph_doc["nodes"]:
+        state["nodes"][n["id"]] = {"status": "pending", "attempts": 0, "gate": n.get("gate")}
+    spec = h.build_node_spec(state, graph_doc, roles, "prd")
+    check("spec 에 사용 불가 표시", bool((spec or {}).get("_model_unavailable")), repr(spec))
+    check("spec 에 모델이 없다 (런타임 기본 모델로 흘리지 않음)",
+          (spec or {}).get("model") is None, repr(spec))
+    calls = []
+    h.errors.clear()
+    real_runner = h.load_runner
+
+    real_dispatch = real_runner("dispatch")
+
+    class FakeDispatch:
+        """run_wave 만 가로챈다 — 실제 CLI 를 부르지 않는다. 나머지는 실제 모듈."""
+        def __getattr__(self, name):
+            return getattr(real_dispatch, name)
+
+        @staticmethod
+        def run_wave(specs, *a, **k):
+            calls.append([s["id"] for s in specs])
+            return []
+
+    def fake_load_runner(name):
+        return FakeDispatch() if name == "dispatch" else real_runner(name)
+
+    h.load_runner = fake_load_runner
+    try:
+        h.dispatch_ready(state, graph_doc, roles, dry_run=False)
+    except SystemExit:
+        pass
+    except Exception as exc:  # noqa: BLE001
+        calls.append(f"예외 {type(exc).__name__}")
+    finally:
+        h.load_runner = real_runner
+    check("dispatch 가 그 노드를 실행하지 않는다",
+          not any("prd" in (c if isinstance(c, list) else []) for c in calls), repr(calls))
+    check("dispatch 가 사유를 보고", any("prd" in e and "사용 불가" in e for e in h.errors),
+          repr(h.errors))
+    h.errors.clear()
+    del os.environ["HARNESS_MODEL_AVAILABILITY"]
+    import shutil
+    shutil.rmtree(os.path.join(ROOT, "runs", run_id), ignore_errors=True)
+
 print("\n── 8. 그래프에 모델 이름을 적지 않는다 ──")
 graph_dir = os.path.join(ROOT, "orchestration")
 model_ids = {m["id"] for rt in roles["runtimes"].values()
@@ -289,6 +348,12 @@ check("codex: 미지원 문구 감지",
                            "with a ChatGPT account.") is not None)
 check("codex: model_not_found 감지",
       ad.detect_exhaustion(adapters["codex"], '"codex_error_info":"model_not_found"') is not None)
+
+print("\n── 10b. 사람이 적는 verified 는 폐기 ──")
+for rt_name, rt in roles["runtimes"].items():
+    stale = [k for k, m in rt["models"].items() if "verified" in m]
+    check(f"{rt_name}: 카탈로그에 verified 필드 없음 (가용성은 probe 기록이 정본)", not stale,
+          repr(stale))
 
 print("\n── 11. lint 는 후보 목록을 검사한다 ──")
 bad = fixture_roles()

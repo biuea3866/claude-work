@@ -185,7 +185,10 @@ def adapt_node_for_failover(node: dict, source: dict, target: dict) -> tuple[dic
         else:
             notes.append(f"{key} 제거 — {target['id']} 미지원")
 
-    fallback_model = source.get("failover", {}).get("fallback_model")
+    # 대체 모델은 bin/harness 가 failover.fallback_tier 를 roles.json·가용성 기록으로 해석해
+    # spec 에 실어 준다. fallback_model(리터럴)은 하위 호환으로만 남긴다 — 카탈로그를 따라가지 않는다.
+    fallback_model = ((node.get("_fallback_models") or {}).get(target["id"])
+                      or source.get("failover", {}).get("fallback_model"))
     if fallback_model and "model" in target_flags:
         adapted["model"] = fallback_model
         if node.get("model"):

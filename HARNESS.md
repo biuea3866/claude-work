@@ -78,11 +78,11 @@
 | 새 스킬 | `skills/<name>/SKILL.md` (frontmatter `requires`·`roles`) + `skills/README.md` | `harness lint` |
 | 새 커맨드 | `commands/<name>.md` + `skills/README.md` 커맨드 표 (**`commands/README.md` 금지** — `/README` 커맨드가 생긴다) | `harness lint` |
 | 새 훅 | `hooks/<name>.sh` (`chmod +x`, 입력 JSON 자체 가드) + `policy.json` `gates` + `hooks/README.md` | `harness lint` · `harness build` |
-| 라우팅 변경 (모델·런타임·프로파일) | `roles.json` `bindings` | `harness graph --sync` → `harness lint` |
-| 새 런타임·모델 | `roles.json` `runtimes.<rt>.models/tiers` (+ `verified` 실측) + **`orchestration/runner/adapters/<rt>.toml`** (`[access]` 3등급 필수) + `adapters/README.md` 표 | `harness lint` · `harness test adapter` · `harness role --compact` |
+| 라우팅 변경 (모델·런타임·프로파일) | `roles.json` `bindings` | `harness graph` (해석 확인) → `harness lint` |
+| 새 런타임·모델 | `roles.json` `runtimes.<rt>.models/tiers` (tier.model = 우선순위 후보 목록, 가용성은 `harness models probe` 실측) + **`orchestration/runner/adapters/<rt>.toml`** (`[access]` 3등급 필수) + `adapters/README.md` 표 | `harness lint` · `harness test adapter` · `harness role --compact` |
 | role 실행 구성·교차 검증 | `roles.json` `roles.<role>.exec` / `.verifies` | `harness lint` · `harness test multiagent` |
 | 실행 계층 코드 | `orchestration/runner/*.py` + 해당 `tests/test_*.py` (**테스트 먼저**) | `harness test` |
-| 그래프 노드 추가·변경 | `orchestration/<graph>.json` (`runtime`/`tier`는 `null`로 위임) | `harness graph --sync` · `harness lint` |
+| 그래프 노드 추가·변경 | `orchestration/<graph>.json` (`runtime`/`tier`는 `null`로 위임) | `harness graph` · `harness lint` |
 | 새 계약 | `contracts/<name>.schema.json` + `contracts/README.md` + 필요 시 `semantic_checks()` | `harness validate <계약> <샘플>` |
 | 권한·env·게이트 | `policy.json` (시크릿은 `${secrets.KEY}`) | `harness lint` · `harness build --install` |
 | **표면 추가·삭제 직후 (필수)** | — | `harness lint && harness test && harness score` — 오류 0 · 테스트 전량 통과 · FAIL 영역 0 확인 |
@@ -100,7 +100,7 @@
 | E. 온보딩 | 8 | onboarding 문서, `doctor` 자가진단 |
 | F. 유지보수성 | 12 | 변경 절차 표, cross-file drift 검증 수단, SSOT 맵 |
 | G. 안전성 | 12 | 시크릿 가드, 파괴적 명령 차단, 모델 SSOT 단일화 |
-| H. 문서 정합성 | 10 | 에이전트 필수 섹션, 스킬 선언, `_routing` 주석 최신 |
+| H. 문서 정합성 | 10 | 에이전트 필수 섹션, 스킬 선언, 그래프에 모델 이름 없음 |
 
 **채점**: 영역별 통과율 ≥80% → PASS(만점) / 40~80% → PARTIAL(절반) / <40% → FAIL(0).
 **게이트**: **FAIL 영역이 2개 이상이면 총점과 무관하게 하네스 신뢰 불가**다. 합격선은 90점.
@@ -115,7 +115,7 @@
 - **심링크 대상을 복사본으로 되돌리지 않는다.** `~/.claude/{rules,agents,skills,commands,hooks,mcp}`는 `~/.harness`를 가리키는 심링크다.
 - **어댑터는 덮어쓰기가 아니라 병합한다.** `settings.json`에는 Orca 등 외부 도구가 주입한 항목이 공존한다. 어댑터는 **하네스가 소유한 항목만** 교체하고 나머지는 보존한다.
 - **모델은 `roles.json`이 단독 소유한다.** `agents/*.md` frontmatter에 `model:`을 넣지 않는다 — 넣으면 그것이 바인딩을 이겨 라우팅이 무력화된다 (lint가 오류로 잡는다).
-- 변경 후에는 `bin/harness lint && bin/harness test && bin/harness build && bin/harness doctor`를 돌린다. 라우팅을 바꿨으면 `bin/harness graph --sync`로 그래프 주석까지 갱신한다.
+- 변경 후에는 `bin/harness lint && bin/harness test && bin/harness build && bin/harness doctor`를 돌린다. 모델을 추가·교체했으면 `bin/harness models probe`로 계정 가용성을 기록한다 — 사용 불가 후보는 라우팅이 건너뛰고, 후보가 전부 사용 불가면 `run new`가 시작을 거부한다.
 
 ## 참고
 

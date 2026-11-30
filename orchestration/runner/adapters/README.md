@@ -61,7 +61,7 @@
 | 키 | 의미 |
 |---|---|
 | `fallback_to` | 대체 런타임 id. 없는 id·자기 자신이면 **로드 시점에 실패** |
-| `fallback_model` | 대체 런타임의 모델 id (노드 모델은 원 런타임 전용이라 못 넘긴다) |
+| `fallback_tier` | 대체 런타임에서 쓸 tier. `bin/harness` 가 roles.json 후보·가용성 기록으로 모델을 해석해 spec(`_fallback_models`)에 싣는다. 리터럴 `fallback_model` 은 하위 호환으로만 읽는다 |
 | `exhaustion_patterns` | stdout+stderr 에 대소문자 무시로 검사하는 정규식 배열 |
 | `[failover.translate.<key>.<value>]` | 런타임 전환 시 키·값 명시 변환 |
 

@@ -50,7 +50,7 @@
 | `~/.claude/settings.json` | `policy.json` + `secrets.local.json` | `harness build --install` |
 | `~/.claude/CLAUDE.md` | `rules/00-core-directives.md` | `harness build --install` |
 | `~/.codex/hooks.json` · `AGENTS.md` | `policy.json` | `harness build --install` |
-| 그래프 노드의 `_routing` 주석 | `roles.json` 바인딩 | `harness graph --sync` |
+| 노드별 해석 모델 (그래프에 적지 않음) | `roles.json` 바인딩 + `runs/model-availability.json` | `harness graph` · `harness models probe` |
 | `~/.claude/{rules,agents,skills,commands,hooks,mcp}` | `~/.harness/*` (심링크) | `harness link --install` |
 | `runs/<run-id>/**` | 실행 이력 | 재생성 안 함 (append-only) |
 

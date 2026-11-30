@@ -85,6 +85,9 @@ check("prd.author = codex/T1 (과제별 PRD 품질 — terra → sol 상향)",
       prd_binding.get("tier") == "T1", repr(prd_binding))
 codex_runtime = roles.get("runtimes", {}).get("codex", {})
 prd_model_alias = (codex_runtime.get("tiers", {}).get(prd_binding.get("tier")) or {}).get("model")
+# tier.model 은 우선순위 후보 목록일 수 있다 — 정적 해석은 첫 후보다.
+if isinstance(prd_model_alias, list):
+    prd_model_alias = prd_model_alias[0] if prd_model_alias else None
 check("prd.author 해석 모델 = gpt-6-sol",
       (codex_runtime.get("models", {}).get(prd_model_alias) or {}).get("id") == "gpt-6-sol",
       repr(prd_model_alias))
